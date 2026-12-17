@@ -2,10 +2,14 @@
 
 ## Unreleased
 
+## 2026.12.17.0 - 2026-12-17
+
 <!-- release-title: Count computer sleep toward TIDAL pauses -->
 
 - Long TIDAL pauses now end at the displayed time even if your computer
   sleeps. If you wake it after that time, downloads resume right away (#88).
+
+[Full changes](https://github.com/OpenNerdz/tidekeeper/compare/v2026.11.1.0...v2026.12.17.0)
 
 ## 2026.11.1.0 - 2026-11-01
 
