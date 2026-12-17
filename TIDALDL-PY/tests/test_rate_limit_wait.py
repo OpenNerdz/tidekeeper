@@ -1,4 +1,4 @@
-import time
+from datetime import datetime
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -153,35 +153,52 @@ class LongRetryAfterTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+        clock = mock.patch("tidal_dl.tidal.time")
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.clock.monotonic.return_value = 100.0
+
     def test_catalog_request_pauses_for_long_retry_after_then_retries(self):
         limited = _response(429, text="rate limited", headers={"Retry-After": "600"})
         success = _response(200, {"id": 1}, text='{"id":1}')
         with mock.patch.object(self.api.session, "get", side_effect=[limited, success]) as get, \
-             mock.patch("tidal_dl.tidal.time.sleep") as sleep, \
+             mock.patch("tidal_dl.tidal.cancellable_sleep") as sleep, \
              mock.patch("tidal_dl.tidal.print") as printed:
+            self.clock.time.side_effect = [1000, 1000, 1599.5, 1600]
             result = self.api._getOnce("albums/1", urlpre=API_BASE_PRIMARY)
         self.assertEqual(result, {"id": 1})
         self.assertEqual(get.call_count, 2)
-        sleep.assert_called_once_with(600.0)
+        self.assertEqual(sleep.call_args_list, [mock.call(1.0), mock.call(0.5)])
         self.assertIn("10 min pause", printed.call_args.args[0])
-        # Other paced requests wait for the same pause.
-        self.assertGreater(self.api.playbackRateLimiter._nextAllowed, time.monotonic() + 500)
+        self.assertIn(f"Waiting until {datetime.fromtimestamp(1600):%H:%M}", printed.call_args.args[0])
+
+    def test_shared_limiter_counts_suspend_and_honours_longest_pause(self):
+        limiter = RequestRateLimiter(minInterval=1.0)
+        limiter.holdUntil(4600)
+        limiter.holdUntil(2000)
+        self.clock.time.side_effect = [1000, 1000, 4500, 4700, 4700]
+        with mock.patch("tidal_dl.tidal.cancellable_sleep") as sleep:
+            limiter.wait()
+        self.assertEqual(sleep.call_args_list, [mock.call(1.0), mock.call(1.0)])
 
     def test_manifest_request_pauses_for_long_retry_after_then_retries(self):
         limited = _response(429, text="rate limited", headers={"Retry-After": "3600"})
         success = _response(200, {"data": {"attributes": {"manifest": "ok"}}})
         with mock.patch.object(self.api.session, "get", side_effect=[limited, success]), \
              mock.patch.object(self.api, "_waitForStreamRequestQuota"), \
-             mock.patch("tidal_dl.tidal.time.sleep") as sleep, \
+             mock.patch("tidal_dl.tidal.cancellable_sleep") as sleep, \
              mock.patch("tidal_dl.tidal.print"):
+            self.clock.time.side_effect = [1000, 1000, 4700, 4700]
+            SETTINGS.adaptiveRateLimit = True
             result = self.api._getOpenApiTrackManifestOnce(1, ["FLAC"], "DOWNLOAD")
+            self.api.playbackRateLimiter.wait()
         self.assertEqual(result, {"manifest": "ok"})
-        sleep.assert_called_once_with(3600.0)
+        sleep.assert_called_once_with(1.0)
 
     def test_pause_beyond_the_cap_fails_without_waiting(self):
         limited = _response(429, text="rate limited", headers={"Retry-After": str(7 * 60 * 60)})
         with mock.patch.object(self.api.session, "get", return_value=limited) as get, \
-             mock.patch("tidal_dl.tidal.time.sleep") as sleep, \
+             mock.patch("tidal_dl.tidal.cancellable_sleep") as sleep, \
              mock.patch("tidal_dl.tidal.print"):
             with self.assertRaises(TidalApiError) as raised:
                 self.api._getOnce("albums/1", urlpre=API_BASE_PRIMARY)
@@ -192,12 +209,13 @@ class LongRetryAfterTests(unittest.TestCase):
     def test_repeated_pauses_stop_at_the_cap(self):
         limited = _response(429, text="rate limited", headers={"Retry-After": str(4 * 60 * 60)})
         with mock.patch.object(self.api.session, "get", return_value=limited) as get, \
-             mock.patch("tidal_dl.tidal.time.sleep") as sleep, \
+             mock.patch("tidal_dl.tidal.cancellable_sleep") as sleep, \
              mock.patch("tidal_dl.tidal.print"):
+            self.clock.time.side_effect = [1000, 1000, 15400]
             with self.assertRaises(TidalApiError):
                 self.api._getOnce("albums/1", urlpre=API_BASE_PRIMARY)
         self.assertEqual(get.call_count, 2)
-        sleep.assert_called_once_with(4 * 60 * 60.0)
+        sleep.assert_called_once_with(1.0)
 
     def test_pause_text(self):
         for seconds, text in [(91, "2 min"), (600, "10 min"), (3600, "1 h"), (5000, "1 h 24 min")]:

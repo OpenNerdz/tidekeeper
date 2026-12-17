@@ -18,7 +18,7 @@ from .runtime import print, check_cancelled, DownloadCancelled, sleep as cancell
 import logging
 import math
 from collections import OrderedDict
-from datetime import datetime, timedelta
+from datetime import datetime
 from threading import Lock, RLock
 from urllib.parse import quote, unquote, urlparse
 
@@ -88,6 +88,12 @@ PREVIEW_REASONS = {
 REPLAY_GAIN_FIELDS = ('trackReplayGain', 'trackPeakAmplitude', 'albumReplayGain', 'albumPeakAmplitude')
 
 
+def _waitUntil(deadline):
+    """Count time spent suspended even on systems where sleep timers stop."""
+    while (remaining := deadline - time.time()) > 0:
+        cancellable_sleep(min(remaining, 1.0))
+
+
 class RequestRateLimiter:
     def __init__(self, minInterval=1.0, jitter=0.5):
         self.minInterval = minInterval
@@ -96,23 +102,25 @@ class RequestRateLimiter:
         self._successes = 0
         self._lock = Lock()
         self._nextAllowed = 0.0
+        self._pauseUntil = 0.0
 
     def effectiveInterval(self):
         return max(self.minInterval, self._adaptiveInterval)
 
-    def penalize(self, retryAfter=None):
+    def penalize(self, retryAfter=None, *, schedule=True):
         with self._lock:
             current = self.effectiveInterval()
             target = float(retryAfter) if retryAfter is not None else max(5.0, current * 2.0)
             self._adaptiveInterval = min(300.0, max(current, target))
             self._successes = 0
-            self._nextAllowed = max(self._nextAllowed, time.monotonic() + self._adaptiveInterval)
+            if schedule:
+                self._nextAllowed = max(self._nextAllowed, time.monotonic() + self._adaptiveInterval)
             return self._adaptiveInterval
 
     def holdUntil(self, deadline):
         """Keep other paced requests back until a server-requested pause ends."""
         with self._lock:
-            self._nextAllowed = max(self._nextAllowed, deadline)
+            self._pauseUntil = max(self._pauseUntil, deadline)
 
     def reward(self):
         with self._lock:
@@ -129,15 +137,25 @@ class RequestRateLimiter:
         if self.effectiveInterval() <= 0:
             return 0.0
 
-        with self._lock:
-            now = time.monotonic()
-            delay = max(0.0, self._nextAllowed - now)
-            base = now + delay
-            self._nextAllowed = base + self.effectiveInterval() + random.uniform(0, self.jitter)
+        # Keep ordinary request spacing monotonic. Reserve a slot only after
+        # the wall-clock pause ends, in case another worker extends it.
+        paused = 0.0
+        while True:
+            with self._lock:
+                deadline = self._pauseUntil
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    now = time.monotonic()
+                    delay = max(0.0, self._nextAllowed - now)
+                    base = now + delay
+                    self._nextAllowed = base + self.effectiveInterval() + random.uniform(0, self.jitter)
+                    break
+            paused += remaining
+            _waitUntil(deadline)
 
         if delay > 0:
             cancellable_sleep(delay)
-        return delay
+        return paused + delay
 
 
 PLAYBACK_RATE_LIMITER = RequestRateLimiter()
@@ -473,15 +491,16 @@ class TidalAPI(object):
             # The pause itself satisfies TIDAL; only ease back in afterwards.
             penalize = getattr(self.playbackRateLimiter, 'penalize', None)
             if penalize is not None:
-                penalize()
+                penalize(schedule=False)
+        deadline = time.time() + seconds
         holdUntil = getattr(self.playbackRateLimiter, 'holdUntil', None)
         if holdUntil is not None:
-            holdUntil(time.monotonic() + seconds)
-        resume = datetime.now() + timedelta(seconds=seconds)
+            holdUntil(deadline)
+        resume = datetime.fromtimestamp(deadline)
         print(f"Too many requests: TIDAL asked for a {_pauseText(seconds)} pause. "
               f"Waiting until {resume:%H:%M}; cancel to stop.")
         response.close()
-        cancellable_sleep(seconds)
+        _waitUntil(deadline)
         budget.paused += seconds
 
     def _backOffForAssetNotReady(self, response, attempt):

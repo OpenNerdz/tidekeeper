@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+<!-- release-title: Count computer sleep toward TIDAL pauses -->
+
+- Long TIDAL pauses now end at the displayed time even if your computer
+  sleeps. If you wake it after that time, downloads resume right away (#88).
+
 ## 2026.11.1.0 - 2026-11-01
 
 <!-- release-title: Fix failed downloads in the Linux apps -->
