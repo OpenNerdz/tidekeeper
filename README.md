@@ -1,4 +1,4 @@
-![Tidekeeper](assets/tidekeeper-banner.png?raw=1)
+![Tidekeeper](assets/tidekeeper-banner-black.svg)
 
 # Tidekeeper
 
