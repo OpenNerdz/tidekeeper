@@ -28,7 +28,7 @@ try:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QApplication, QComboBox, QLabel
 except ImportError:  # pragma: no cover - GUI extra not installed
-    QApplication = None
+    raise unittest.SkipTest("PySide6 is not installed") from None
 
 SIZES = ((980, 640), (1180, 780), (1720, 1000))
 
@@ -167,7 +167,6 @@ def _backend():
     return FakeTidal()
 
 
-@unittest.skipIf(QApplication is None, "PySide6 is not installed")
 class ClickThroughTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

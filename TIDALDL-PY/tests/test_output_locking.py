@@ -247,7 +247,11 @@ with output_lock(sys.argv[1]):
     def test_termux_locks_live_in_private_home_and_distinguish_destinations(self):
         private_home = self.root / 'private-home'
         private_home.mkdir()
-        first, second = self.root / 'shared' / 'album-1', self.root / 'shared' / 'album-2'
+        first = self.root / 'shared' / 'album-1'
+        # Different destinations can share one of the 256 slots, so pick two that do not.
+        slot = {n: runtime._slot_path('', os.path.realpath(self.root / 'shared' / f'album-{n}' / 'track'))
+                for n in range(1, 20)}
+        second = self.root / 'shared' / f'album-{next(n for n in slot if slot[n] != slot[1])}'
         first.mkdir(parents=True)
         second.mkdir(parents=True)
         with mock.patch.dict(os.environ, {'TERMUX_VERSION': 'test', 'HOME': str(private_home)}):

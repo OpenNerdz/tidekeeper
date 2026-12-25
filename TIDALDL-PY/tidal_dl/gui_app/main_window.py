@@ -275,6 +275,7 @@ class MainWindow(QMainWindow):
             lambda section, _order: section < 0 and self.set_search_results(self.results, self.search_status.text()))
         self.queue_table.horizontalHeader().sortIndicatorChanged.connect(
             lambda section, _order: section < 0 and self.refresh_queue_table())
+        self._fit_sidebar()
         self._bind_shortcuts()
         self.version_label.setText(f"Version {self.backend.version()}")
         self.refresh_settings()
@@ -329,7 +330,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
     def _build_sidebar(self) -> QFrame:
-        sidebar = QFrame()
+        sidebar = self.sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(SIDEBAR_WIDTH)
         layout = QVBoxLayout(sidebar)
@@ -356,6 +357,18 @@ class MainWindow(QMainWindow):
             widget.clicked.connect(lambda _checked=False, name=name: self.show_screen(name))
             layout.addWidget(widget)
         return sidebar
+
+    def _fit_sidebar(self):
+        """Some systems' fonts are wider than the one the sidebar was designed with."""
+        widest = 0
+        for text in ("Update available", "Restart to update", "Updating · 100%"):
+            self.update_toggle.setText(text)
+            self.update_toggle.ensurePolished()
+            widest = max(widest, self.update_toggle.sizeHint().width())
+        self.update_toggle.setText("")
+        margins = self.sidebar.layout().contentsMargins()
+        # One more for the border on the sidebar's right edge.
+        self.sidebar.setFixedWidth(max(SIDEBAR_WIDTH, widest + margins.left() + margins.right() + 1))
 
     def _build_notice(self) -> QWidget:
         """One line above the page for the thing that currently blocks the user."""
@@ -393,7 +406,7 @@ class MainWindow(QMainWindow):
         self.activity_progress = ProgressBar()
         self.activity_progress.setFixedWidth(200)
         self.activity_percent = label("", "Meta")
-        self.activity_percent.setFixedWidth(92)
+        self.activity_percent.setMinimumWidth(92)
         self.activity_percent.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.cancel_queue_button = button("Cancel", "danger",
                                           tooltip="Stop now. Partial files are kept, so you can resume later.")
@@ -632,7 +645,8 @@ class MainWindow(QMainWindow):
         self.segment_workers = SpinBox()
         self.segment_workers.setRange(1, 8)
         for spin in (self.request_interval, self.concurrent_tracks, self.segment_workers):
-            spin.setFixedWidth(110)
+            spin.setMinimumWidth(110)
+            spin.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             fix_height(spin)
         self.checks["downloadDelay"].toggled.connect(self._update_request_interval_enabled)
         self.checks["multiThread"].toggled.connect(self.concurrent_tracks.setEnabled)
