@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+<!-- release-title: A redesigned desktop app that updates itself -->
+
+- Redesign the desktop app with a sidebar, one clear page per task, and a bar on
+  every page that shows what is downloading, overall progress, and any problems.
+- Update the desktop app from inside the app: it checks once a day, downloads in the
+  background, and reopens in the new version. This now works for the downloadable
+  Windows, macOS, and Linux apps too, and `--update` works in the terminal ones.
+- Verify each update against its published checksum and test it before it replaces
+  the installed version, and put the old version back if the new one doesn't open.
+- Use the new Tidekeeper logo in the app and as its icon on Windows and macOS.
+- Download any search result with one click, including while other downloads run.
+- Show why a download failed in its own row, and filter the queue by status.
+- Keep search results in TIDAL's order until you sort them.
+- Fix a selection carrying over to different items after a new search.
+- Fetch an album's cover once instead of again for every track.
+- Make progress updates much lighter with long queues.
+
 ## 2026.12.25.0 - 2026-12-25
 
 <!-- release-title: Reliable cancelling, retries, and artist downloads -->

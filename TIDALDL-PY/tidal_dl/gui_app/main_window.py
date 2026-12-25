@@ -4,17 +4,20 @@ Layout
 ------
 ::
 
+    +-----------+--------------------------------------------------+
+    | Search    |                                                  |
+    | Add links |   One page at a time                             |
+    | Downloads |                                                  |
+    |           |                                                  |
+    | Settings  |                                                  |
+    | Account   |                                                  |
+    +-----------+--------------------------------------------------+
+    | Activity: what is happening now   progress   [Start | Cancel] |
     +--------------------------------------------------------------+
-    | Header: brand              [session toggle] [settings toggle] |
-    +------------------------------------------------+-------------+
-    | Find bar   [Search | Links]  type  query  [Go]  | Inspector   |
-    | Results panel  (table, selection actions)       |  Settings   |
-    | ------- splitter --------------------------     |  or         |
-    | Queue panel    (table, transport, log)          |  Account    |
-    +------------------------------------------------+-------------+
 
-The inspector is hidden until a header toggle opens it. Presentation
-helpers live in :mod:`tidal_dl.gui_app.widgets`; this module owns behaviour.
+The activity bar stays on every page, so progress and problems never depend
+on which page is open. Presentation helpers live in
+:mod:`tidal_dl.gui_app.widgets`; this module owns behaviour.
 """
 
 from __future__ import annotations
@@ -23,16 +26,15 @@ import time
 import webbrowser
 from collections import Counter
 from html import escape
+from itertools import chain
 from typing import List, Tuple
 from urllib.parse import quote
 
-from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPalette, QShortcut, QTextCursor
+from PySide6.QtCore import QEvent, QItemSelectionModel, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPalette, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -43,7 +45,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QSizePolicy,
     QSplitter,
-    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -59,6 +60,7 @@ from ..enums import (
 from ..inputs import parse_direct_inputs
 from ..settings import SETTINGS
 from ..runtime import redact
+from ..updater import RELEASES_URL, UpdateError, clean_up, signal_ready
 from .backend import (
     SearchItem,
     TidekeeperBackend,
@@ -68,24 +70,42 @@ from .backend import (
     queue_identity,
     with_video_only,
 )
-from .style import APP_STYLESHEET, FONT_MONO, TOKENS
+from .brand import Logo, brand_icon
+from .style import APP_STYLESHEET, TOKENS
 from .supporters import bundled_supporters
+from .updates import UpdateCard
 from .widgets import (
+    GLYPH_ROLE,
     PROGRESS_PERCENT_ROLE,
     PROGRESS_STATE_ROLE,
-    BrandMark,
+    SUBTEXT_ROLE,
+    ActionDelegate,
+    ActivityBar,
+    Card,
+    ComboBox,
+    DoubleSpinBox,
+    ElidedLabel,
     EmptyOverlay,
-    FormSection,
-    Panel,
+    KindDelegate,
+    NavButton,
+    Page,
+    ProgressBar,
+    QualityDelegate,
     QueueProgressDelegate,
     SegmentedControl,
+    SettingRow,
+    SpinBox,
+    StateTile,
     StatusDelegate,
-    brand_icon,
+    Switch,
+    TextDelegate,
+    TitleDelegate,
     button,
     configure_table,
     dot_icon,
     fix_columns,
     fix_height,
+    glyph_icon,
     hint,
     label,
     log_view,
@@ -103,12 +123,18 @@ __all__ = [
     "run_app",
 ]
 
-# "workspace" is the always-visible find/results/queue view; the other two
-# name the inspector pages.
-SCREEN_ORDER = ("workspace", "settings", "account")
-INSPECTOR_WIDTH = 380
-FIND_MODE_SEARCH, FIND_MODE_LINKS = 0, 1
-LINKS_ROW_HEIGHT = 64 + 8 + 30  # paste box, gap, action row
+SCREEN_ORDER = ("search", "links", "downloads", "settings", "account")
+SIDEBAR_WIDTH = 196
+RESULT_ACTION_COLUMN = 6
+QUEUE_COLUMNS = {0: 150, 3: 120, 4: 220, 5: 140}
+QUEUE_COLUMNS_COMPACT = {0: 110, 3: 96, 4: 170, 5: 116}
+DEVICE_LOGIN_TEXT = "Sign in to TIDAL"
+SEARCH_TYPES = (("All", Type.Null), ("Tracks", Type.Track), ("Albums", Type.Album),
+                ("Playlists", Type.Playlist), ("Artists", Type.Artist), ("Videos", Type.Video))
+PROBLEM_STATUSES = ("Failed", "Partial", "Interrupted", "Cancelled")
+QUEUE_FILTERS = (("All", None), ("To do", ("Queued", "Downloading")), ("Done", ("Done",)),
+                 ("Incomplete", PROBLEM_STATUSES))
+SETTINGS_TABS = ("General", "Files", "File names", "Speed", "Advanced")
 
 PRIORITY_PRESETS = [
     (" > ".join(item.name for item in audio_quality_fallbacks(AudioQuality.Max)) + " (default)",
@@ -119,15 +145,35 @@ PRIORITY_PRESETS = [
        [item.name for item in audio_quality_fallbacks(quality)])
       for quality in (AudioQuality.Atmos, AudioQuality.HiFi)],
 ]
+SETTING_SWITCHES = (
+    ("checkExist", "Skip files you already have", "Existing downloads are left alone."),
+    ("saveCovers", "Save cover art", "Put the cover image in the album folder."),
+    ("lyricFile", "Save lyrics", "Write a lyrics file next to each track."),
+    ("saveAlbumInfo", "Save album info", "Write a text file with the album's details."),
+    ("saveAsFlac", "Use the .flac extension", "Save FLAC audio as .flac files."),
+    ("usePlaylistFolder", "Give playlists their own folder", "Keep playlist tracks together."),
+    ("includeEP", "Include EPs and singles", "Applies when you download a whole artist."),
+    ("downloadVideos", "Include videos with albums", "Also fetch the videos that belong to an album."),
+    ("saveReceipts", "Save download receipts",
+     "A small .tidekeeper.json file lets Tidekeeper check quality and repair missing tags. "
+     "When off, skipping only checks that a file exists."),
+    ("multiThread", "Download several tracks at once", "Faster for albums and playlists."),
+    ("downloadDelay", "Pause between requests", "Gentler on TIDAL, which helps you avoid rate limits."),
+    ("adaptiveRateLimit", "Adjust the pause automatically", "Slow down when TIDAL asks, then speed up again."),
+    ("showProgress", "Log progress", "Write progress lines to the download log."),
+    ("showTrackInfo", "Log track details", "Write stream details to the download log."),
+    ("checkForUpdates", "Check for updates", "Ask GitHub once a day whether there is a new version."),
+)
 NAMING_HINT = (
-    "{ArtistName} {AlbumArtistName} {AlbumTitle} {AlbumYear} {TrackNumber} "
-    "{TrackTitle} {PlaylistName} {VideoTitle} {StreamQuality} {Codec} {Flag}"
+    "You can use {ArtistName} {AlbumArtistName} {AlbumTitle} {AlbumYear} {TrackNumber} {TrackTitle} "
+    "{PlaylistName} {VideoTitle} {StreamQuality} {Codec} {Flag}. "
+    "The full list is in docs/filename-templates.md."
 )
 RESULTS_EMPTY = (
-    "Search the TIDAL catalog, paste links, or drop links and list files here.\n"
-    "Double-click an artist to browse their tracks."
+    "Find something to download.\n"
+    "Search above, or drop TIDAL links anywhere on this window."
 )
-QUEUE_EMPTY = "Nothing queued. Add results or links above."
+QUEUE_EMPTY = "Nothing here yet.\nDownload something from Search or Add links."
 QUEUE_STATE = {
     "Done": "done",
     "Failed": "failed",
@@ -198,19 +244,37 @@ class MainWindow(QMainWindow):
         self._supporters_loaded_at = 0.0
         self._supporters_loading = False
 
-        self._mono_font = QFont()
-        self._mono_font.setFamilies([name.strip().strip('"') for name in FONT_MONO.split(",")])
-        self._mono_font.setPointSizeF(max(8.0, self._mono_font.pointSizeF() - 1))
+        self._searched = False
+        self._login_expired = False
+        self._signed_in = False
+        self.screen = self._previous_screen = "search"
+        # What the current run covers, so overall progress has a fixed meaning.
+        self._run_items = None
+        self._run_finished = set()
+        self._run_requested = set()
+        self._run_totals = 0, 0
+        self._active_row = 0
+        # Set while the updated app opens, and once it has taken over.
+        self._handover = None
+        self._handed_over = False
+        self._handover_timer = QTimer(self)
+        self._handover_timer.setInterval(150)
+        self._handover_timer.timeout.connect(self._watch_handover)
 
         self.setWindowTitle("Tidekeeper")
-        self.setMinimumSize(1024, 620)
-        self.resize(1180, 760)
+        self.setMinimumSize(980, 640)
+        self.resize(1180, 780)
         self.setStyleSheet(APP_STYLESHEET)
         # Links dragged from a browser or list files from a file manager land in Links.
         self.setAcceptDrops(True)
         self._build()
         self.results_table.viewport().installEventFilter(self)
         self.queue_table.viewport().installEventFilter(self)
+        # A third click on a header clears the sort, which should bring back the original order.
+        self.results_table.horizontalHeader().sortIndicatorChanged.connect(
+            lambda section, _order: section < 0 and self.set_search_results(self.results, self.search_status.text()))
+        self.queue_table.horizontalHeader().sortIndicatorChanged.connect(
+            lambda section, _order: section < 0 and self.refresh_queue_table())
         self._bind_shortcuts()
         self.version_label.setText(f"Version {self.backend.version()}")
         self.refresh_settings()
@@ -219,7 +283,7 @@ class MainWindow(QMainWindow):
         self.queue = self.backend.load_queue()
         self.refresh_queue_table()
         self.update_action_states()
-        self.show_screen("workspace")
+        self.show_screen("search")
 
     # ------------------------------------------------------------------ build
 
@@ -229,9 +293,7 @@ class MainWindow(QMainWindow):
         root_layout = QVBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
-        root_layout.addWidget(self._build_header())
         self.shutdown_notice = label('', 'ShutdownNotice')
-        self.shutdown_notice.setTextFormat(Qt.PlainText)
         self.shutdown_notice.setWordWrap(True)
         self.shutdown_notice.setAccessibleName('Closing Tidekeeper')
         self.shutdown_notice.setContentsMargins(12, 8, 12, 8)
@@ -239,429 +301,356 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self.shutdown_notice)
 
         self.body = QWidget()
-        body = QHBoxLayout(self.body)
+        body = QVBoxLayout(self.body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
+        upper = QHBoxLayout()
+        upper.setSpacing(0)
+        upper.addWidget(self._build_sidebar())
 
-        workspace = QWidget()
-        workspace.setObjectName("Workspace")
-        workspace_layout = QVBoxLayout(workspace)
-        workspace_layout.setContentsMargins(12, 12, 12, 12)
-        workspace_layout.setSpacing(10)
-        workspace_layout.addWidget(self._build_find_bar())
-
-        self.workspace_splitter = QSplitter(Qt.Vertical)
-        self.workspace_splitter.setChildrenCollapsible(False)
-        self.workspace_splitter.addWidget(self._build_results_panel())
-        self.workspace_splitter.addWidget(self._build_queue_panel())
-        self.workspace_splitter.setStretchFactor(0, 3)
-        self.workspace_splitter.setStretchFactor(1, 2)
-        self.workspace_splitter.setSizes([400, 280])
-        workspace_layout.addWidget(self.workspace_splitter, 1)
-        body.addWidget(workspace, 1)
-
-        body.addWidget(self._build_inspector())
+        content = QVBoxLayout()
+        content.setSpacing(0)
+        content.addWidget(self._build_notice())
+        self.page_stack = QStackedWidget()
+        self.pages = {
+            "search": self._build_search_page(),
+            "links": self._build_links_page(),
+            "downloads": self._build_downloads_page(),
+            "settings": self._build_settings_page(),
+            "account": self._build_account_page(),
+        }
+        for name in SCREEN_ORDER:
+            self.page_stack.addWidget(self.pages[name])
+        content.addWidget(self.page_stack, 1)
+        upper.addLayout(content, 1)
+        body.addLayout(upper, 1)
+        body.addWidget(self._build_activity_bar())
         root_layout.addWidget(self.body, 1)
         self.setCentralWidget(root)
 
-    def _build_header(self) -> QFrame:
-        header = QFrame()
-        header.setObjectName("Header")
-        header.setFixedHeight(40)
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(12, 0, 8, 0)
-        layout.setSpacing(8)
-        layout.addWidget(BrandMark())
-        layout.addWidget(label("Tidekeeper", "Wordmark"))
-        layout.addStretch(1)
+    def _build_sidebar(self) -> QFrame:
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(SIDEBAR_WIDTH)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(12, 20, 12, 12)
+        layout.setSpacing(4)
+        layout.addWidget(Logo(158), 0, Qt.AlignHCenter)
+        layout.addSpacing(18)
+        self.search_toggle = NavButton("Search", "search", "Find music and videos  (Ctrl+F)")
+        self.links_toggle = NavButton("Add links", "link", "Paste TIDAL links, IDs or a list file  (Ctrl+L)")
+        self.downloads_toggle = NavButton("Downloads", "download", "See progress and manage the queue  (Ctrl+D)")
+        self.settings_toggle = NavButton("Settings", "settings", "Quality, folders, names and speed  (Ctrl+,)")
+        self.session_toggle = NavButton("Account", "account")
+        self.nav = dict(zip(SCREEN_ORDER, (self.search_toggle, self.links_toggle, self.downloads_toggle,
+                                           self.settings_toggle, self.session_toggle)))
+        for name, widget in self.nav.items():
+            if name == "settings":
+                layout.addStretch(1)
+                self.update_toggle = NavButton("", "update", "See what is new and update")
+                self.update_toggle.setCheckable(False)
+                self.update_toggle.setProperty("highlight", True)
+                self.update_toggle.clicked.connect(self.show_updates)
+                self.update_toggle.hide()
+                layout.addWidget(self.update_toggle)
+            widget.clicked.connect(lambda _checked=False, name=name: self.show_screen(name))
+            layout.addWidget(widget)
+        return sidebar
 
-        self.session_toggle = button("Signed out", "header", checkable=True)
-        self.session_toggle.clicked.connect(lambda checked: self._toggle_inspector("account", checked))
-        self.settings_toggle = button("Settings", "header", checkable=True, tooltip="Settings  (Ctrl+,)")
-        self.settings_toggle.clicked.connect(lambda checked: self._toggle_inspector("settings", checked))
-        layout.addWidget(self.session_toggle)
-        layout.addWidget(self.settings_toggle)
-        return header
+    def _build_notice(self) -> QWidget:
+        """One line above the page for the thing that currently blocks the user."""
+        self.notice = QWidget()
+        outer = QVBoxLayout(self.notice)
+        outer.setContentsMargins(24, 16, 24, 0)
+        frame = self.notice_frame = QFrame()
+        frame.setObjectName("Notice")
+        frame.setFixedHeight(50)
+        self.notice_text = ElidedLabel()
+        self.notice_button = button("Sign in", "primary", tooltip="Sign in with a one-time code.")
+        self.notice_button.clicked.connect(self._sign_in_from_notice)
+        self.notice_later_button = button("Later", "ghost", tooltip="The update is used next time you open Tidekeeper.")
+        self.notice_restart_button = button("Restart now", "primary", tooltip="Reopen Tidekeeper in the new version.")
+        self.notice_later_button.clicked.connect(self._dismiss_update_notice)
+        self.notice_restart_button.clicked.connect(self.restart_for_update)
+        layout = row(self.notice_text, self.notice_later_button, self.notice_restart_button, self.notice_button,
+                     margins=(16, 0, 8, 0))
+        layout.setStretch(0, 1)
+        frame.setLayout(layout)
+        outer.addWidget(frame)
+        self.notice.hide()
+        return self.notice
 
-    # --------------------------------------------------------------- find bar
-
-    def _build_find_bar(self) -> QWidget:
-        bar = QWidget()
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-
-        self.find_mode = SegmentedControl(["Search", "Links"])
-        self.find_mode.changed.connect(self._set_find_mode)
-        layout.addWidget(self.find_mode, 0, Qt.AlignTop)
-
-        self.find_stack = QStackedWidget()
-        self.find_stack.addWidget(self._build_search_row())
-        self.find_stack.addWidget(self._build_links_row())
-        layout.addWidget(self.find_stack, 1)
-        self._set_find_mode(FIND_MODE_SEARCH)
-        return bar
-
-    def _build_search_row(self) -> QWidget:
-        self.search_type = QComboBox()
-        self.search_type.addItem("All", Type.Null)
-        for item in (Type.Track, Type.Album, Type.Playlist, Type.Artist, Type.Video):
-            self.search_type.addItem(item.name, item)
-        self.search_type.setFixedWidth(112)
-        self.search_type.setToolTip("Content type to search for.")
-        self.search_text = QLineEdit()
-        self.search_text.setAccessibleName('Search TIDAL')
-        self.search_text.setPlaceholderText("Artist, album, track, playlist or a TIDAL URL   (Ctrl+F)")
-        self.search_text.setClearButtonEnabled(True)
-        self.search_button = button("Search", tooltip="Search TIDAL for the selected content type.")
-        self.search_button.setMinimumWidth(88)
-        self.search_button.clicked.connect(self.run_search)
-        self.search_text.returnPressed.connect(self.run_search)
-        self.search_text.textChanged.connect(self.update_search_action)
-        fix_height(self.search_type, self.search_text)
-
-        widget = QWidget()
-        layout = row(self.search_type, self.search_text, self.search_button)
-        layout.setStretch(1, 1)
-        widget.setLayout(layout)
-        return widget
-
-    def _build_links_row(self) -> QWidget:
-        self.direct_text = QTextEdit()
-        self.direct_text.setAccessibleName('TIDAL links or list files')
-        self.direct_text.setObjectName("LinksInput")
-        self.direct_text.setAcceptRichText(False)
-        self.direct_text.setPlaceholderText(
-            "One TIDAL URL or ID per line, comma-separated IDs, or the path to a .txt list"
-        )
-        self.direct_text.setFixedHeight(64)
-        self.direct_video_only = QCheckBox("Videos only")
-        self.direct_video_only.setToolTip("Skip audio for artist, album, playlist, mix or file downloads.")
-        self.direct_browse_button = button("Choose file…", "ghost", tooltip="Pick a text file of TIDAL URLs.")
-        self.direct_queue_button = button("Add to queue", "primary", tooltip="Queue every URL, ID or file line.")
-        self.direct_download_button = button("Download now", tooltip="Queue and start every line.")
-        self.direct_browse_button.clicked.connect(self.browse_direct_file)
-        self.direct_queue_button.clicked.connect(self.add_direct_to_queue)
-        self.direct_download_button.clicked.connect(self.download_direct)
-        self.direct_text.textChanged.connect(self.update_direct_actions)
-
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        layout.addWidget(self.direct_text)
-        layout.addLayout(
-            row(
-                self.direct_browse_button,
-                self.direct_video_only,
-                None,
-                self.direct_queue_button,
-                self.direct_download_button,
-            )
-        )
-        return widget
-
-    def _set_find_mode(self, index: int):
-        self.find_stack.setCurrentIndex(index)
-        self.find_stack.setFixedHeight(LINKS_ROW_HEIGHT if index == FIND_MODE_LINKS else 30)
-        if self.find_mode.current_index() != index:
-            self.find_mode.set_current_index(index)
-        (self.direct_text if index == FIND_MODE_LINKS else self.search_text).setFocus()
-
-    # ---------------------------------------------------------------- results
-
-    def _build_results_panel(self) -> Panel:
-        panel = Panel()
-        self.back_results_button = button("← Back", "ghost", tooltip="Return to the previous result list.")
-        self.back_results_button.clicked.connect(self.show_previous_results)
-        self.search_status = label("", "Meta")
-        self.search_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.artist_tracks_button = button("Tracks", "ghost", tooltip="Browse every track by the selected artist.")
-        self.artist_videos_button = button("Videos", "ghost", tooltip="Browse videos by the selected artist.")
-        self.artist_tracks_button.clicked.connect(self.view_selected_artist_tracks)
-        self.artist_videos_button.clicked.connect(self.view_selected_artist_videos)
-        header = panel.header
-        header.addWidget(self.back_results_button)
-        header.addWidget(label("Results", "PanelTitle"))
-        header.addWidget(self.search_status, 1)
-        header.addWidget(self.artist_tracks_button)
-        header.addWidget(self.artist_videos_button)
-
-        self.results_table = QTableWidget(0, 6)
-        self.results_table.setAccessibleName('Search results')
-        configure_table(self.results_table, ["Type", "Title", "Artists", "Quality", "Duration", "ID"])
-        fix_columns(self.results_table, {0: 80, 2: 130, 3: 160, 4: 72, 5: 104})
-        self.results_table.itemSelectionChanged.connect(self.update_result_actions)
-        self.results_table.itemDoubleClicked.connect(self.open_result_item)
-        self.results_empty = EmptyOverlay(self.results_table, RESULTS_EMPTY)
-        panel.set_body(self.results_table)
-
-        self.selection_label = label("", "Meta")
-        self.result_video_only = QCheckBox("Videos only")
-        self.result_video_only.setToolTip("Queue the selected rows in videos-only mode.")
-        self.add_queue_button = button("Add to queue", "primary", tooltip="Add selected rows to the queue  (Enter)")
-        self.download_now_button = button("Download now", tooltip="Add selected rows and start downloading.")
-        self.add_queue_button.clicked.connect(self.add_selected_to_queue)
-        self.download_now_button.clicked.connect(self.download_selected)
-        footer = panel.footer
-        footer.addWidget(self.selection_label, 1)
-        footer.addWidget(self.result_video_only)
-        footer.addWidget(self.add_queue_button)
-        footer.addWidget(self.download_now_button)
-        return panel
-
-    # ------------------------------------------------------------------ queue
-
-    def _build_queue_panel(self) -> Panel:
-        panel = Panel()
+    def _build_activity_bar(self) -> ActivityBar:
+        self.activity_bar = ActivityBar()
+        self.activity_bar.setToolTip("Open Downloads")
+        self.activity_bar.clicked.connect(self._open_activity)
+        self.activity_tile = StateTile()
+        self.activity_title = ElidedLabel("", "Headline")
         self.queue_status = label("", "Meta")
         self.queue_status.setTextFormat(Qt.RichText)
         self.queue_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._queue_message = ""
-        self.remove_queue_button = button("Remove", "ghost", tooltip="Remove selected rows  (Delete)")
-        self.clear_queue_button = button("Clear all", "ghost", tooltip="Remove all queue rows. Undo is available until the next removal.")
-        self.clear_done_button = button("Clear done", "ghost", tooltip="Remove completed rows while keeping unfinished work.")
-        self.undo_queue_button = button("Undo", "ghost", tooltip="Undo the last queue removal  (Ctrl+Z in the queue)")
-        self.retry_failed_button = button("Retry incomplete", tooltip="Retry failed, partial, interrupted, or cancelled items.")
-        self.log_toggle = button("Log", "ghost", checkable=True, tooltip="Show download output.")
-        self.cancel_queue_button = button("Cancel", "danger", tooltip="Cancel downloads and keep partial transfers for retry.")
-        self.start_queue_button = button("Start", "primary", tooltip="Download all unfinished queue items.")
-        self.start_queue_button.setMinimumWidth(80)
-        self.remove_queue_button.clicked.connect(self.remove_selected_queue_items)
-        self.clear_queue_button.clicked.connect(self.clear_queue)
-        self.clear_done_button.clicked.connect(self.clear_completed_queue_items)
-        self.undo_queue_button.clicked.connect(self.undo_queue_removal)
-        self.retry_failed_button.clicked.connect(self.retry_failed_downloads)
-        self.log_toggle.toggled.connect(self._set_log_visible)
+        self.activity_progress = ProgressBar()
+        self.activity_progress.setFixedWidth(200)
+        self.activity_percent = label("", "Meta")
+        self.activity_percent.setFixedWidth(92)
+        self.activity_percent.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.cancel_queue_button = button("Cancel", "danger",
+                                          tooltip="Stop now. Partial files are kept, so you can resume later.")
+        self.start_queue_button = button("Start downloads", "primary", glyph="download",
+                                         tooltip="Download everything that is not finished.")
         self.cancel_queue_button.clicked.connect(self.cancel_downloads)
         self.start_queue_button.clicked.connect(self.start_queue_download)
-        header = panel.header
-        header.addWidget(label("Queue", "PanelTitle"))
-        header.addWidget(self.queue_status, 1)
-        for widget in (self.log_toggle, self.cancel_queue_button, self.start_queue_button):
-            header.addWidget(widget)
 
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        text.addStretch(1)
+        text.addWidget(self.activity_title)
+        text.addWidget(self.queue_status)
+        text.addStretch(1)
+        layout = QHBoxLayout(self.activity_bar)
+        layout.setContentsMargins(20, 0, 24, 0)
+        layout.setSpacing(14)
+        layout.addWidget(self.activity_tile)
+        layout.addLayout(text, 1)
+        for widget in (self.activity_percent, self.activity_progress, self.cancel_queue_button,
+                       self.start_queue_button):
+            layout.addWidget(widget)
+        return self.activity_bar
+
+    # ----------------------------------------------------------------- search
+
+    def _build_search_page(self) -> Page:
+        page = Page()
+        self.search_text = QLineEdit()
+        self.search_text.setObjectName("SearchField")
+        self.search_text.setAccessibleName('Search TIDAL')
+        self.search_text.setPlaceholderText("Search artists, albums, tracks… or paste a TIDAL link")
+        self.search_text.setClearButtonEnabled(True)
+        self.search_text.addAction(glyph_icon("search", TOKENS["muted"]), QLineEdit.LeadingPosition)
+        self.search_button = button("Search", "primary")
+        self.search_button.setMinimumWidth(104)
+        fix_height(self.search_text, self.search_button, height=44)
+        self.search_button.clicked.connect(self.run_search)
+        self.search_text.returnPressed.connect(self.run_search)
+        self.search_text.textChanged.connect(self.update_search_action)
+        search_row = row(self.search_text, self.search_button, spacing=10)
+        search_row.setStretch(0, 1)
+        page.body.addLayout(search_row)
+
+        self.search_type = SegmentedControl([text for text, _ in SEARCH_TYPES])
+        self.search_type.changed.connect(self._search_type_changed)
+        self.back_results_button = button("Back", "ghost", glyph="back", tooltip="Return to the previous results.")
+        self.back_results_button.clicked.connect(self.show_previous_results)
+        self.search_status = ElidedLabel("", "Meta")
+        self.search_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bar = row(self.back_results_button, self.search_type, self.search_status)
+        bar.setStretch(2, 1)
+        page.body.addLayout(bar)
+
+        card = Card()
+        self.results_table = QTableWidget(0, 7)
+        self.results_table.setAccessibleName('Search results')
+        configure_table(self.results_table, ["Type", "Title", "Artists", "Quality", "Time", "ID", ""])
+        fix_columns(self.results_table, {0: 116, 2: 170, 3: 110, 4: 64, 5: 96, 6: 52})
+        for column, delegate in ((0, KindDelegate), (1, TitleDelegate), (2, TextDelegate), (3, QualityDelegate),
+                                 (4, TextDelegate), (5, TextDelegate), (6, ActionDelegate)):
+            self.results_table.setItemDelegateForColumn(column, delegate(self.results_table))
+        self.results_table.itemSelectionChanged.connect(self.update_result_actions)
+        self.results_table.itemDoubleClicked.connect(self.open_result_item)
+        self.results_table.cellClicked.connect(self._result_action_clicked)
+        self.results_empty = EmptyOverlay(self.results_table, RESULTS_EMPTY)
+        card.body.addWidget(self.results_table, 1)
+
+        self.selection_label = ElidedLabel("", "Meta")
+        self.artist_tracks_button = button("Browse tracks", "ghost", tooltip="List every track by this artist.")
+        self.artist_videos_button = button("Browse videos", "ghost", tooltip="List every video by this artist.")
+        self.artist_tracks_button.clicked.connect(self.view_selected_artist_tracks)
+        self.artist_videos_button.clicked.connect(self.view_selected_artist_videos)
+        self.result_video_only = Switch("Videos only")
+        self.result_video_only.setToolTip("Skip audio and take only the videos from the selected rows.")
+        self.add_queue_button = button("Add to queue", tooltip="Line up the selected rows for later  (Enter)")
+        self.download_now_button = button("Download", "primary", glyph="download",
+                                          tooltip="Download the selected rows now.")
+        self.add_queue_button.clicked.connect(self.add_selected_to_queue)
+        self.download_now_button.clicked.connect(self.download_selected)
+        footer = card.add_footer()
+        footer.addWidget(self.selection_label, 1)
+        for widget in (self.artist_tracks_button, self.artist_videos_button, self.result_video_only,
+                       self.add_queue_button, self.download_now_button):
+            footer.addWidget(widget)
+        page.body.addWidget(card, 1)
+        return page
+
+    # ------------------------------------------------------------------ links
+
+    def _build_links_page(self) -> Page:
+        page = Page("Add links", "Paste TIDAL links or IDs, one per line. You can also drop links or a list file "
+                                 "anywhere on this window.")
+        self.direct_text = QTextEdit()
+        self.direct_text.setAccessibleName('TIDAL links or list files')
+        self.direct_text.setObjectName("LinksInput")
+        self.direct_text.setAcceptRichText(False)
+        # The window handles drops, so a dropped file becomes its path, not a file:// link.
+        self.direct_text.setAcceptDrops(False)
+        self.direct_text.setPlaceholderText(
+            "https://tidal.com/album/…\nhttps://tidal.com/playlist/…\n70973230\n/path/to/my-list.txt"
+        )
+        self.direct_video_only = Switch("Videos only")
+        self.direct_video_only.setToolTip("Skip audio for artist, album, playlist, mix or file downloads.")
+        self.direct_browse_button = button("Choose list file…", glyph="folder",
+                                           tooltip="Pick a text file of TIDAL links.")
+        self.direct_queue_button = button("Add to queue", tooltip="Line up every link for later.")
+        self.direct_download_button = button("Download", "primary", glyph="download",
+                                             tooltip="Download every link now.")
+        self.direct_browse_button.clicked.connect(self.browse_direct_file)
+        self.direct_queue_button.clicked.connect(self.add_direct_to_queue)
+        self.direct_download_button.clicked.connect(self.download_direct)
+        self.direct_text.textChanged.connect(self.update_direct_actions)
+        self.links_status = ElidedLabel("", "Meta")
+        page.body.addWidget(self.direct_text, 1)
+        actions = row(self.direct_browse_button, self.direct_video_only, self.links_status,
+                      self.direct_queue_button, self.direct_download_button, spacing=10)
+        actions.setStretch(2, 1)
+        page.body.addLayout(actions)
+        return page
+
+    # -------------------------------------------------------------- downloads
+
+    def _build_downloads_page(self) -> Page:
+        page = Page("Downloads")
+        self.retry_failed_button = button("Retry incomplete",
+                                          tooltip="Try failed, partial, interrupted and cancelled items again.")
+        self.open_downloads_button = button("Open folder", glyph="folder", tooltip="Open the download folder.")
+        self.retry_failed_button.clicked.connect(self.retry_failed_downloads)
+        self.open_downloads_button.clicked.connect(self.open_download_folder)
+        page.actions.addWidget(self.retry_failed_button)
+        page.actions.addWidget(self.open_downloads_button)
+
+        self.queue_filter = SegmentedControl([name for name, _ in QUEUE_FILTERS])
+        self.queue_filter.changed.connect(self._queue_filter_changed)
+        self.undo_queue_button = button("Undo", "ghost", tooltip="Bring back what you just removed  (Ctrl+Z)")
+        self.remove_queue_button = button("Remove", "ghost", tooltip="Remove the selected rows  (Delete)")
+        self.clear_done_button = button("Clear done", "ghost", tooltip="Remove finished rows and keep the rest.")
+        self.clear_queue_button = button("Clear all", "ghost", tooltip="Empty the queue. You can undo this.")
+        self.log_toggle = button("Log", "ghost", checkable=True, tooltip="Show detailed download output.")
+        self.undo_queue_button.clicked.connect(self.undo_queue_removal)
+        self.remove_queue_button.clicked.connect(self.remove_selected_queue_items)
+        self.clear_done_button.clicked.connect(self.clear_completed_queue_items)
+        self.clear_queue_button.clicked.connect(self.clear_queue)
+        self.log_toggle.toggled.connect(self._set_log_visible)
+        page.body.addLayout(row(self.queue_filter, None, self.undo_queue_button, self.remove_queue_button,
+                                self.clear_done_button, self.clear_queue_button, self.log_toggle, spacing=4))
+
+        card = Card()
         self.queue_table = QTableWidget(0, 6)
         self.queue_table.setAccessibleName('Download queue')
-        configure_table(self.queue_table, ["Type", "Title", "Artists", "Quality", "Status", "Progress"])
-        fix_columns(self.queue_table, {0: 76, 2: 130, 3: 120, 4: 160, 5: 104})
-        self.queue_table.setItemDelegateForColumn(4, StatusDelegate(self.queue_table))
-        self.queue_table.setItemDelegateForColumn(5, QueueProgressDelegate(self.queue_table))
+        configure_table(self.queue_table, ["Type", "Title", "Artists", "Quality", "Status", "Progress"],
+                        row_height=54)
+        fix_columns(self.queue_table, QUEUE_COLUMNS)
+        self._queue_compact = False
+        # The artist is the second line of the title here, which leaves room for the status.
+        self.queue_table.setColumnHidden(2, True)
+        for column, delegate in ((0, KindDelegate), (1, TitleDelegate), (3, QualityDelegate),
+                                 (4, StatusDelegate), (5, QueueProgressDelegate)):
+            self.queue_table.setItemDelegateForColumn(column, delegate(self.queue_table))
         self.queue_table.itemSelectionChanged.connect(self.update_queue_actions)
         self.queue_empty = EmptyOverlay(self.queue_table, QUEUE_EMPTY)
 
         self.download_log = log_view("Download output appears here while the queue runs.")
         self.download_log.setMinimumHeight(72)
         self.download_log.hide()
-
         self.queue_splitter = QSplitter(Qt.Vertical)
         self.queue_splitter.setChildrenCollapsible(False)
         self.queue_splitter.setHandleWidth(1)
         self.queue_splitter.addWidget(self.queue_table)
         self.queue_splitter.addWidget(self.download_log)
-        self.queue_splitter.setStretchFactor(0, 3)
-        self.queue_splitter.setStretchFactor(1, 1)
-        self.queue_detail = label("", "Hint", wrap=True)
+        self.queue_detail = label("", "Problem", wrap=True)
         self.queue_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.queue_detail.setMaximumHeight(44)
-        self.queue_detail.setContentsMargins(10, 5, 10, 5)
+        self.queue_detail.setMaximumHeight(60)
+        self.queue_detail.setContentsMargins(16, 8, 16, 8)
         self.queue_detail.hide()
-        body = QWidget()
-        body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.setSpacing(0)
-        body_layout.addWidget(self.queue_splitter, 1)
-        body_layout.addWidget(self.queue_detail)
-        panel.set_body(body)
-        footer = panel.footer
-        for widget in (self.remove_queue_button, self.clear_done_button, self.clear_queue_button,
-                       self.undo_queue_button):
-            footer.addWidget(widget)
-        footer.addStretch(1)
-        footer.addWidget(self.retry_failed_button)
-        return panel
+        card.body.addWidget(self.queue_splitter, 1)
+        card.body.addWidget(self.queue_detail)
+        page.body.addWidget(card, 1)
+        return page
 
     def _set_log_visible(self, visible: bool):
         self.download_log.setVisible(visible)
         if visible:
             total = max(1, self.queue_splitter.height())
-            self.queue_splitter.setSizes([int(total * 0.65), int(total * 0.35)])
-
-    # -------------------------------------------------------------- inspector
-
-    def _build_inspector(self) -> QFrame:
-        self.inspector = QFrame()
-        self.inspector.setObjectName("Inspector")
-        self.inspector.setFixedWidth(INSPECTOR_WIDTH)
-        layout = QVBoxLayout(self.inspector)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        header = QFrame()
-        header.setObjectName("InspectorHeader")
-        header.setFixedHeight(40)
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(12, 0, 6, 0)
-        header_layout.setSpacing(8)
-        self.inspector_title = label("", "PanelTitle")
-        close_button = button("×", "icon", tooltip="Close  (Esc)")
-        close_button.clicked.connect(lambda: self.show_screen("workspace"))
-        header_layout.addWidget(self.inspector_title, 1)
-        header_layout.addWidget(close_button)
-        layout.addWidget(header)
-
-        self.inspector_stack = QStackedWidget()
-        self.pages = {
-            "settings": self._build_settings_page(),
-            "account": self._build_account_page(),
-        }
-        for name in ("settings", "account"):
-            self.inspector_stack.addWidget(self.pages[name])
-        layout.addWidget(self.inspector_stack, 1)
-        self.inspector.hide()
-        return self.inspector
-
-    def _inspector_content(self) -> tuple[QWidget, QVBoxLayout]:
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(14)
-        return content, layout
+            self.queue_splitter.setSizes([int(total * 0.6), int(total * 0.4)])
 
     # --------------------------------------------------------------- settings
 
-    def _build_settings_page(self) -> QWidget:
-        content, layout = self._inspector_content()
+    def _setting_combo(self) -> ComboBox:
+        combo = ComboBox()
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setFixedWidth(280)
+        fix_height(combo)
+        return combo
 
-        storage = FormSection("Storage")
+    def _build_settings_page(self) -> Page:
+        page = Page("Settings")
+        self.settings_tabs = SegmentedControl(SETTINGS_TABS)
+        page.body.addLayout(row(self.settings_tabs, None))
+
         self.download_path = QLineEdit()
         self.download_path.setAccessibleName("Download folder")
         self.download_path.setPlaceholderText("Folder where downloads are written")
-        browse = button("Browse…", tooltip="Choose a download folder.")
-        open_folder = button("Open", "ghost", tooltip="Open the download folder.")
-        browse.clicked.connect(self.browse_download_path)
-        open_folder.clicked.connect(self.open_download_folder)
+        self.download_path.setMinimumWidth(280)
         fix_height(self.download_path)
-        path_row = row(self.download_path, browse, open_folder)
-        path_row.setStretch(0, 1)
-        storage.add_stacked("Download folder", path_row)
-        layout.addWidget(storage)
+        self.browse_path_button = button("Browse…", tooltip="Choose a download folder.")
+        self.browse_path_button.clicked.connect(self.browse_download_path)
 
-        quality = FormSection("Quality")
-        self.audio_quality = QComboBox()
+        self.audio_quality = self._setting_combo()
         for item in AUDIO_QUALITY_ORDER:
             self.audio_quality.addItem(item.name, item.name)
-        self.priority_preset = QComboBox()
-        self.priority_preset.setToolTip("Fallback order when the requested stream is blocked or unavailable.")
+        self.priority_preset = self._setting_combo()
         for preset_label, order in PRIORITY_PRESETS:
             self.priority_preset.addItem(preset_label, order)
-        self.video_quality = QComboBox()
+        self.video_quality = self._setting_combo()
         for item in VideoQuality:
             self.video_quality.addItem(f"{item.value}p", item.name)
-        for combo in (self.audio_quality, self.priority_preset, self.video_quality):
-            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(12)
-            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            fix_height(combo)
-        quality.add_row("Audio", self.audio_quality)
-        quality.add_row("Fallback", self.priority_preset)
-        quality.add_row("Video", self.video_quality)
-        self.priority_preview = label("", "Meta")
-        self.priority_preview.setWordWrap(True)
-        quality.add_widget(self.priority_preview)
+        self.priority_preview = hint("")
         self.audio_quality.currentIndexChanged.connect(self._update_priority_preview)
         self.priority_preset.currentIndexChanged.connect(self._update_priority_preview)
-        layout.addWidget(quality)
 
         self.checks = {}
-        for key, text in (
-            ("checkExist", "Skip files that already exist"),
-            ("multiThread", "Download tracks in parallel"),
-            ("downloadDelay", "Delay between requests"),
-            ("adaptiveRateLimit", "Adapt the delay automatically"),
-            ("saveCovers", "Save cover art"),
-            ("lyricFile", "Save lyrics"),
-            ("saveAlbumInfo", "Save album info"),
-            ("saveAsFlac", "Save FLAC streams as .flac"),
-            ("saveReceipts", "Save download receipts"),
-            ("usePlaylistFolder", "Put playlists in their own folder"),
-            ("includeEP", "Include EPs and singles"),
-            ("downloadVideos", "Download videos with albums"),
-            ("showProgress", "Log progress lines"),
-            ("showTrackInfo", "Log track details"),
-        ):
-            self.checks[key] = QCheckBox(text)
+        toggles = {}
+        for key, title, description in SETTING_SWITCHES:
+            self.checks[key] = Switch()
+            toggles[key] = (title, description, self.checks[key])
 
-        self.request_interval = QDoubleSpinBox()
+        self.request_interval = DoubleSpinBox()
         self.request_interval.setRange(0.0, 300.0)
         self.request_interval.setSingleStep(0.5)
         self.request_interval.setDecimals(1)
         self.request_interval.setSuffix(" s")
-        self.request_interval.setFixedWidth(96)
-        self.request_interval.setToolTip("Minimum delay between TIDAL playback API requests.")
-        fix_height(self.request_interval)
-        self.checks["downloadDelay"].toggled.connect(self._update_request_interval_enabled)
-
-        self.concurrent_tracks = QSpinBox()
+        self.concurrent_tracks = SpinBox()
         self.concurrent_tracks.setRange(1, 8)
-        self.concurrent_tracks.setToolTip("Tracks processed at once when parallel downloads are enabled.")
-        self.concurrent_tracks.setFixedWidth(72)
-        self.segment_workers = QSpinBox()
+        self.segment_workers = SpinBox()
         self.segment_workers.setRange(1, 8)
-        self.segment_workers.setToolTip("Segments fetched at once per track; all media traffic is capped globally.")
-        self.segment_workers.setFixedWidth(72)
-        fix_height(self.concurrent_tracks)
-        fix_height(self.segment_workers)
+        for spin in (self.request_interval, self.concurrent_tracks, self.segment_workers):
+            spin.setFixedWidth(110)
+            fix_height(spin)
+        self.checks["downloadDelay"].toggled.connect(self._update_request_interval_enabled)
+        self.checks["multiThread"].toggled.connect(self.concurrent_tracks.setEnabled)
+        self.concurrent_tracks.setEnabled(False)
 
-        downloads = FormSection("Downloads")
-        downloads.add_widget(self.checks["checkExist"])
-        downloads.add_widget(self.checks["multiThread"])
-        downloads.add_layout(row(label("Tracks at once", "Meta"), None, self.concurrent_tracks))
-        downloads.add_layout(row(label("Segments per track", "Meta"), None, self.segment_workers))
-        delay_row = row(self.checks["downloadDelay"], None, self.request_interval)
-        downloads.add_layout(delay_row)
-        downloads.add_widget(self.checks["adaptiveRateLimit"])
-        layout.addWidget(downloads)
-
-        files = FormSection("Files")
-        self.checks["saveReceipts"].setToolTip(
-            "Writes a small .tidekeeper.json file next to each download so Tidekeeper can check "
-            "its quality and repair missing tags. When off, skipping only checks that a file exists."
-        )
-        for key in ("saveCovers", "lyricFile", "saveAlbumInfo", "saveAsFlac", "saveReceipts", "usePlaylistFolder"):
-            files.add_widget(self.checks[key])
-        layout.addWidget(files)
-
-        catalog = FormSection("Catalog")
-        catalog.add_widget(self.checks["includeEP"])
-        catalog.add_widget(self.checks["downloadVideos"])
-        layout.addWidget(catalog)
-
-        naming = FormSection("Naming")
         self.album_format = QLineEdit()
         self.playlist_format = QLineEdit()
         self.track_format = QLineEdit()
         self.video_format = QLineEdit()
-        for text, widget in (
-            ("Album folder", self.album_format),
-            ("Playlist folder", self.playlist_format),
-            ("Track file", self.track_format),
-            ("Video file", self.video_format),
-        ):
+        for widget in (self.album_format, self.playlist_format, self.track_format, self.video_format):
             widget.setObjectName("Mono")
-            widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            widget.setToolTip("Use naming tokens such as {ArtistName}, {TrackTitle}, {AlbumTitle} and "
-                              "{TrackNumber}. See docs/filename-templates.md for every token.")
+            widget.setMinimumWidth(430)
             fix_height(widget)
-            naming.add_stacked(text, widget)
-        naming.add_widget(hint(NAMING_HINT))
-        layout.addWidget(naming)
 
-        advanced = FormSection("Advanced")
-        self.language = QComboBox()
+        self.language = self._setting_combo()
         for index, name in self.backend.language_choices():
             self.language.addItem(name, index)
-        self.api_client = QComboBox()
+        self.api_client = self._setting_combo()
         for item in self.backend.api_clients():
             self.api_client.addItem(f'{item["index"]} · {item["platform"]}', item["index"])
             self.api_client.setItemData(
@@ -669,173 +658,213 @@ class MainWindow(QMainWindow):
                 f'{item["index"]} · {item["platform"]} ({item["formats"]})',
                 Qt.ToolTipRole,
             )
-        for combo in (self.language, self.api_client):
-            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(12)
-            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            fix_height(combo)
-        advanced.add_row("Log language", self.language)
-        advanced.add_row("TIDAL client", self.api_client)
-        advanced.add_widget(hint("Changing the client signs you out; sign in again afterwards."))
-        advanced.add_widget(self.checks["showProgress"])
-        advanced.add_widget(self.checks["showTrackInfo"])
-        layout.addWidget(advanced)
-        layout.addStretch(1)
 
-        page = QWidget()
-        page_layout = QVBoxLayout(page)
-        page_layout.setContentsMargins(0, 0, 0, 0)
-        page_layout.setSpacing(0)
-        page_layout.addWidget(scroll_area(content), 1)
+        sections = (
+            (("Download folder", "Where your music and videos are saved.",
+              row(self.download_path, self.browse_path_button)),
+             ("Audio quality", "The best quality to ask TIDAL for.", self.audio_quality),
+             ("If that quality is unavailable", self.priority_preview, self.priority_preset),
+             ("Video quality", "The highest video resolution to download.", self.video_quality),
+             toggles["checkExist"],
+             toggles["checkForUpdates"]),
+            tuple(toggles[key] for key in ("saveCovers", "lyricFile", "saveAlbumInfo", "saveAsFlac",
+                                           "usePlaylistFolder", "includeEP", "downloadVideos", "saveReceipts")),
+            (("Album folder", "", self.album_format),
+             ("Playlist folder", "", self.playlist_format),
+             ("Track file", "", self.track_format),
+             ("Video file", "", self.video_format)),
+            (toggles["multiThread"],
+             ("Tracks at once", "How many tracks to download side by side.", self.concurrent_tracks),
+             ("Parts per track", "How many pieces of one track to fetch at once.", self.segment_workers),
+             toggles["downloadDelay"],
+             ("Pause length", "The shortest gap between playback requests.", self.request_interval),
+             toggles["adaptiveRateLimit"]),
+            (("TIDAL client", "Changing this signs you out. Sign in again afterwards.", self.api_client),
+             ("Log language", "The language used in download output.", self.language),
+             toggles["showProgress"],
+             toggles["showTrackInfo"]),
+        )
+        self.settings_stack = QStackedWidget()
+        for index, settings in enumerate(sections):
+            content = QWidget()
+            layout = QVBoxLayout(content)
+            layout.setContentsMargins(0, 0, 8, 0)
+            layout.setSpacing(12)
+            card = Card()
+            for title, description, control in settings:
+                line = SettingRow(title, description, control)
+                line.setProperty("last", control is settings[-1][2])
+                card.body.addWidget(line)
+            layout.addWidget(card)
+            if SETTINGS_TABS[index] == "File names":
+                layout.addWidget(hint(NAMING_HINT))
+            layout.addStretch(1)
+            self.settings_stack.addWidget(scroll_area(content))
+        self.settings_tabs.changed.connect(self.settings_stack.setCurrentIndex)
+        page.body.addWidget(self.settings_stack, 1)
 
-        footer = QFrame()
-        footer.setObjectName("PanelFooter")
-        footer.setFixedHeight(44)
-        self.settings_status = label("", "Meta")
-        self.settings_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.reload_settings_button = button("Reload", "ghost", tooltip="Discard unsaved changes and reload from disk.")
-        self.save_settings_button = button("Save", "primary", tooltip="Write these settings to disk.")
+        self.settings_status = ElidedLabel("", "Meta")
+        self.reload_settings_button = button("Discard changes", "ghost",
+                                             tooltip="Go back to the settings saved on disk.")
+        self.save_settings_button = button("Save settings", "primary",
+                                           tooltip="Keep these settings after a restart.")
         self.reload_settings_button.clicked.connect(self.reload_settings)
         self.save_settings_button.clicked.connect(self.save_settings)
-        footer_layout = row(self.settings_status, self.reload_settings_button,
-                            self.save_settings_button, margins=(12, 0, 12, 0))
-        footer_layout.setStretch(0, 1)
-        footer.setLayout(footer_layout)
-        page_layout.addWidget(footer)
+        footer = row(self.settings_status, self.reload_settings_button, self.save_settings_button)
+        footer.setStretch(0, 1)
+        page.body.addLayout(footer)
         return page
 
     # ---------------------------------------------------------------- account
 
-    def _build_account_page(self) -> QWidget:
-        content, layout = self._inspector_content()
+    def _build_account_page(self) -> Page:
+        page = Page("Account")
 
-        session = FormSection("Session")
+        session = self.session_card = Card("TIDAL session", padded=True)
         self.auth_dot = label("")
         self.auth_dot.setFixedSize(10, 10)
-        self.auth_label = label("Signed out")
+        self.auth_label = ElidedLabel("Signed out")
         self.session_meta = label("", "Meta")
-        self.refresh_login_button = button("Refresh", tooltip="Refresh the saved token if possible.")
-        self.logout_button = button("Log out", "danger", tooltip="Remove the saved local login.")
+        self.refresh_login_button = button("Refresh login", tooltip="Renew the saved login.")
+        self.logout_button = button("Log out", "danger", tooltip="Remove the login saved on this computer.")
         self.refresh_login_button.clicked.connect(self.refresh_saved_login)
         self.logout_button.clicked.connect(self.logout)
-        session.add_layout(row(self.auth_dot, self.auth_label, None, spacing=8))
-        session.add_widget(self.session_meta)
-        session.add_layout(row(self.refresh_login_button, self.logout_button, None))
-        layout.addWidget(session)
+        status_row = row(self.auth_dot, self.auth_label)
+        status_row.setStretch(1, 1)
+        session.body.addLayout(status_row)
+        session.body.addWidget(self.session_meta)
+        session.body.addLayout(row(self.refresh_login_button, self.logout_button, None))
 
-        device = FormSection("Device login")
-        device.add_widget(hint("Sign in at tidal.com with a one-time code. Recommended."))
-        self.device_login_button = button("Start device login", "primary", tooltip="Request a TIDAL device code.")
+        self.login_card = Card("Sign in", padded=True)
+        self.login_card.body.addWidget(hint("Get a one-time code, then approve it on TIDAL's website."))
+        self.device_login_button = button(DEVICE_LOGIN_TEXT, "primary")
         self.device_login_button.clicked.connect(self.start_device_login)
         self.login_code_label = label("", "Code")
         self.login_code_label.setAlignment(Qt.AlignCenter)
+        self.login_code_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.login_url = QLineEdit()
         self.login_url.setObjectName("Mono")
+        self.login_url.setAccessibleName("Sign-in address")
         self.login_url.setReadOnly(True)
         fix_height(self.login_url)
-        self.open_login_button = button("Open in browser", tooltip="Open the device login URL.")
+        self.open_login_button = button("Open TIDAL in browser", tooltip="Open the sign-in page.")
         self.open_login_button.clicked.connect(self.open_login_url)
         self.login_challenge = QWidget()
-        challenge_layout = QVBoxLayout(self.login_challenge)
-        challenge_layout.setContentsMargins(0, 0, 0, 0)
-        challenge_layout.setSpacing(8)
-        challenge_layout.addWidget(self.login_code_label)
-        url_row = row(self.login_url, self.open_login_button)
-        url_row.setStretch(0, 1)
-        challenge_layout.addLayout(url_row)
+        challenge = QVBoxLayout(self.login_challenge)
+        challenge.setContentsMargins(0, 0, 0, 0)
+        challenge.setSpacing(8)
+        challenge.addWidget(self.login_code_label)
+        challenge.addWidget(self.login_url)
         self.login_challenge.hide()
-        device.add_layout(row(self.device_login_button, None))
-        device.add_widget(self.login_challenge)
-        layout.addWidget(device)
+        self.login_card.body.addWidget(self.login_challenge)
+        self.login_card.body.addLayout(row(self.open_login_button, self.device_login_button, None))
+        self.open_login_button.hide()
 
-        token = FormSection("Manual token")
+        self.token_toggle = button("Use an access token instead", "ghost", checkable=True,
+                                   tooltip="For tokens copied from another signed-in client.")
         self.access_token = QLineEdit()
         self.access_token.setAccessibleName('Access token')
-        self.access_token.setEchoMode(QLineEdit.Password)
         self.access_token.setPlaceholderText("Access token")
         self.refresh_token = QLineEdit()
         self.refresh_token.setAccessibleName('Refresh token')
-        self.refresh_token.setEchoMode(QLineEdit.Password)
         self.refresh_token.setPlaceholderText("Refresh token (optional)")
+        for widget in (self.access_token, self.refresh_token):
+            widget.setEchoMode(QLineEdit.Password)
         fix_height(self.access_token, self.refresh_token)
-        self.token_login_button = button("Save token", tooltip="Use tokens copied from another signed-in client.")
+        self.token_login_button = button("Save token")
         self.token_login_button.clicked.connect(self.login_with_token)
-        token.add_widget(self.access_token)
-        token.add_widget(self.refresh_token)
-        token.add_layout(row(self.token_login_button, None))
-        layout.addWidget(token)
+        self.token_form = QWidget()
+        token_layout = QVBoxLayout(self.token_form)
+        token_layout.setContentsMargins(0, 0, 0, 0)
+        token_layout.setSpacing(8)
+        token_layout.addWidget(self.access_token)
+        token_layout.addWidget(self.refresh_token)
+        token_layout.addLayout(row(self.token_login_button, None))
+        self.token_form.hide()
+        self.token_toggle.toggled.connect(self.token_form.setVisible)
+        self.login_card.body.addLayout(row(self.token_toggle, None))
+        self.login_card.body.addWidget(self.token_form)
 
-        maintenance = FormSection("Maintenance")
+        self.updates = UpdateCard(self.backend, self.start_worker, self._start_account_action,
+                                  lambda text: self.account_log.append(redact(text).strip()))
+        self.updates.changed.connect(self._update_changed)
+        self.updates.restart_requested.connect(self.restart_for_update)
+
+        self.maintenance_card = maintenance = Card("Help", padded=True)
         self.version_label = label("", "Meta")
-        self.doctor_button = button("Run doctor", tooltip="Check auth, download path, client and local tools.")
-        self.update_button = button("Update", tooltip="Update the Tidekeeper install from PyPI.")
+        maintenance.body.addWidget(self.version_label)
+        self.doctor_button = button("Check my setup", tooltip="Test the login, folder, client and local tools.")
         self.doctor_button.clicked.connect(self.run_doctor)
-        self.update_button.clicked.connect(lambda: self.update_tidekeeper(True))
-        maintenance.add_layout(row(self.doctor_button, self.update_button, None, self.version_label))
-        layout.addWidget(maintenance)
+        maintenance.body.addLayout(row(self.doctor_button, None))
 
-        supporters = FormSection("Supporters")
-        supporters.add_widget(label("People who have starred Tidekeeper on GitHub.", "Meta"))
+        supporters = Card("Supporters", padded=True)
         self.supporters_status = label("", "Meta")
-        self.refresh_supporters_button = button("Refresh", "ghost", tooltip="Refresh the GitHub supporter list.")
+        self.refresh_supporters_button = button("Refresh", "ghost", tooltip="Reload the list from GitHub.")
         self.refresh_supporters_button.clicked.connect(lambda: self.load_supporters(force=True))
-        supporters.add_layout(row(self.supporters_status, None, self.refresh_supporters_button))
+        supporters.body.addWidget(hint("People who starred Tidekeeper on GitHub. Thank you!"))
+        supporters.body.addLayout(row(self.supporters_status, None, self.refresh_supporters_button))
         self.supporters_list = QListWidget()
         self.supporters_list.setObjectName("Supporters")
         self.supporters_list.setAccessibleName("GitHub supporters")
-        self.supporters_list.setFixedHeight(132)
+        self.supporters_list.setMinimumHeight(110)
         self.supporters_list.setUniformItemSizes(True)
         self.supporters_list.itemActivated.connect(self.open_supporter)
-        supporters.add_widget(self.supporters_list)
-        layout.addWidget(supporters)
-        layout.addStretch(1)
+        supporters.body.addWidget(self.supporters_list, 1)
 
-        self.account_log = log_view("Login, doctor and update output appears here.")
-        self.account_log.setMinimumHeight(96)
+        content = QWidget()
+        columns = QHBoxLayout(content)
+        columns.setContentsMargins(0, 0, 8, 0)
+        columns.setSpacing(12)
+        for cards in ((session, self.login_card, self.updates, maintenance), (supporters,)):
+            column = QVBoxLayout()
+            column.setSpacing(12)
+            for card in cards:
+                column.addWidget(card, 1 if card is supporters else 0)
+            if len(cards) > 1:
+                column.addStretch(1)
+            columns.addLayout(column, 3 if len(cards) > 1 else 2)
+        self.account_scroll = scroll_area(content)
+        page.body.addWidget(self.account_scroll, 1)
 
-        splitter = QSplitter(Qt.Vertical)
-        splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(1)
-        splitter.addWidget(scroll_area(content))
-        splitter.addWidget(self.account_log)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        splitter.setSizes([460, 220])
-        return splitter
+        output = Card()
+        self.account_log = log_view("Sign-in, setup check and update messages appear here.")
+        self.account_log.setFixedHeight(120)
+        output.body.addWidget(self.account_log)
+        output.hide()
+        self.account_log.textChanged.connect(lambda: output.setVisible(bool(self.account_log.toPlainText())))
+        page.body.addWidget(output)
+        return page
 
     # -------------------------------------------------------------- shortcuts
 
     def _bind_shortcuts(self):
         QShortcut(QKeySequence.Find, self, activated=self._focus_search)
-        QShortcut(QKeySequence("Ctrl+,"), self, activated=lambda: self._toggle_inspector("settings"))
+        for keys, name in (("Ctrl+L", "links"), ("Ctrl+D", "downloads"), ("Ctrl+,", "settings")):
+            QShortcut(QKeySequence(keys), self, activated=lambda name=name: self.show_screen(name))
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._escape)
         for key in (Qt.Key_Return, Qt.Key_Enter):
             shortcut = QShortcut(QKeySequence(key), self.results_table, activated=self.add_selected_to_queue)
             shortcut.setContext(Qt.WidgetShortcut)
         remove = QShortcut(QKeySequence(Qt.Key_Delete), self.queue_table, activated=self.remove_selected_queue_items)
         remove.setContext(Qt.WidgetShortcut)
-        undo = QShortcut(QKeySequence.Undo, self.queue_table, activated=self.undo_queue_removal)
-        undo.setContext(Qt.WidgetShortcut)
+        undo = QShortcut(QKeySequence.Undo, self.pages["downloads"], activated=self.undo_queue_removal)
+        undo.setContext(Qt.WidgetWithChildrenShortcut)
 
     def _focus_search(self):
-        self._set_find_mode(FIND_MODE_SEARCH)
+        self.show_screen("search")
         self.search_text.selectAll()
 
     def _escape(self):
-        if self.inspector.isVisible():
-            self.show_screen("workspace")
+        if self.screen in ("settings", "account"):
+            self.show_screen(self._previous_screen)
 
     # ---------------------------------------------------------------- helpers
 
-    def _table_cell(self, value, item=None, *, mono: bool = False, muted: bool = False) -> QTableWidgetItem:
+    def _table_cell(self, value, item=None) -> QTableWidgetItem:
         cell = QTableWidgetItem(str(value))
         cell.setToolTip(str(value))
         if item is not None:
             cell.setData(Qt.UserRole, item)
-        if mono:
-            cell.setFont(self._mono_font)
-        if muted:
-            cell.setForeground(QColor(TOKENS["muted"]))
         return cell
 
     def _update_request_interval_enabled(self, enabled: bool):
@@ -848,27 +877,62 @@ class MainWindow(QMainWindow):
         return cell.data(Qt.UserRole)
 
     @staticmethod
+    def _selected_rows(table: QTableWidget) -> List[int]:
+        """Selected rows the user can see; a filter must not leave hidden targets."""
+        rows = {index.row() for index in table.selectionModel().selectedRows()}
+        return sorted(index for index in rows if not table.isRowHidden(index))
+
+    @staticmethod
     def _plural(count: int, word: str) -> str:
         return f"{count} {word}{'' if count == 1 else 's'}"
 
     def show_screen(self, name: str):
-        if name not in SCREEN_ORDER:
+        if name not in self.pages:
             return
-        if name == "workspace":
-            self.inspector.hide()
-        else:
-            self.inspector_stack.setCurrentWidget(self.pages[name])
-            self.inspector_title.setText("Settings" if name == "settings" else "Account")
-            self.inspector.show()
-            if name == "account":
-                self.load_supporters()
-        self.settings_toggle.setChecked(name == "settings")
-        self.session_toggle.setChecked(name == "account")
+        if name not in ("settings", "account"):
+            self._previous_screen = name
+        self.screen = name
+        self.page_stack.setCurrentWidget(self.pages[name])
+        for key, widget in self.nav.items():
+            widget.setChecked(key == name)
+        if name == "account":
+            self.load_supporters()
+        elif name == "search":
+            self.search_text.setFocus()
+        elif name == "links":
+            self.direct_text.setFocus()
+        elif name == "downloads":
+            self.queue_table.setFocus()
+        if name in ("settings", "account"):
+            self.pages[name].setFocus()
+        self._update_notice()
 
-    def _toggle_inspector(self, name: str, checked: bool | None = None):
-        if checked is None:
-            checked = not (self.inspector.isVisible() and self.inspector_stack.currentWidget() is self.pages[name])
-        self.show_screen(name if checked else "workspace")
+    def _update_notice(self):
+        """Say what is in the way, and offer the fix, before the user hits it."""
+        locked = self.screen in ("settings", "account") and (self.download_in_progress or self._account_busy)
+        signed_out = not self._signed_in and self.screen != "account"
+        if locked:
+            self.notice_text.setText("Locked while downloads are running." if self.download_in_progress
+                                     else "Locked until the account update finishes.")
+        elif signed_out:
+            self.notice_text.setText("Sign in to TIDAL to search and download.")
+        update_ready = (self.updates.state == "ready" and not self.updates.dismissed
+                        and not (locked or signed_out or self.download_in_progress))
+        if update_ready:
+            self.notice_text.setText(f"Tidekeeper {self.updates.release.version} is ready.")
+        if self.notice_frame.property("good") != update_ready:
+            self.notice_frame.setProperty("good", update_ready)
+            self.notice_frame.style().unpolish(self.notice_frame)
+            self.notice_frame.style().polish(self.notice_frame)
+        self.notice_button.setVisible(signed_out and not locked)
+        self.notice_later_button.setVisible(update_ready)
+        self.notice_restart_button.setVisible(update_ready)
+        self.notice.setVisible(locked or signed_out or update_ready)
+
+    def _sign_in_from_notice(self):
+        self.show_screen("account")
+        if not (self.login_polling or self._device_request_inflight):
+            self.start_device_login()
 
     def start_worker(self, worker):
         self.active_workers.add(worker)
@@ -931,12 +995,17 @@ class MainWindow(QMainWindow):
             self.cancel_search()
             return
         text = self.search_text.text().strip()
-        kind = self.search_type.currentData()
+        kind = SEARCH_TYPES[self.search_type.current_index()][1]
         if not text:
-            self.search_status.setText("Enter a search term or TIDAL URL.")
+            self.search_status.setText("Type something to search for.")
             return
         self.result_history = []
+        self._searched = True
         self._start_search(self.backend.search, text, kind)
+
+    def _search_type_changed(self, _index: int):
+        if self._searched and self.search_text.text().strip() and not self.search_in_progress:
+            self.run_search()
 
     def _start_search(self, fn, *args, status_text="Searching…", result_label=None):
         self.search_in_progress = True
@@ -964,21 +1033,27 @@ class MainWindow(QMainWindow):
 
     def set_search_results(self, items: List[SearchItem], status_text: str | None = None):
         self.results = items
+        # Rows are reused, so an old selection would point at different items.
+        self.results_table.clearSelection()
         self.results_table.setSortingEnabled(False)
         self.results_table.setRowCount(len(items))
         for row_index, item in enumerate(items):
-            values = [item.kind.name, item.title, item.artists, item.quality, item.duration, item.identifier]
+            artist = item.kind == Type.Artist
+            values = [item.kind.name, item.title, item.artists, item.quality, item.duration, item.identifier, ""]
             for col, value in enumerate(values):
                 if col == 4:
                     cell = _SortKeyTableWidgetItem(str(value), _duration_sort_key(value))
                     cell.setToolTip(str(value))
                 else:
-                    cell = self._table_cell(value, item if col == 0 else None, mono=col == 5, muted=col in (0, 5))
-                if col in (4, 5):
-                    cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if col == 1:
+                    cell = self._table_cell(value, item if col == 0 else None)
+                if col == 0:
+                    cell.setData(GLYPH_ROLE, item.kind.name)
+                elif col == 1:
                     cell.setToolTip('\n'.join(filter(None, [item.title, item.artists, item.duration,
                                                           f'ID: {item.identifier}'])))
+                elif col == RESULT_ACTION_COLUMN:
+                    cell.setData(GLYPH_ROLE, "chevron" if artist else "download")
+                    cell.setToolTip("Browse tracks" if artist else "Download now")
                 self.results_table.setItem(row_index, col, cell)
         self.results_table.setSortingEnabled(True)
         self.results_empty.set_text("No results. Try another term or content type.")
@@ -1014,12 +1089,21 @@ class MainWindow(QMainWindow):
 
     def open_result_item(self, cell: QTableWidgetItem):
         item = self._row_item(self.results_table, cell.row())
-        if item is None or self.search_in_progress:
+        if item is None or self.search_in_progress or cell.column() == RESULT_ACTION_COLUMN:
             return
         if item.kind != Type.Artist:
             self.add_selected_to_queue()
             return
         self._load_artist_children(item, self.backend.artist_tracks, "track")
+
+    def _result_action_clicked(self, row_index: int, column: int):
+        item = self._row_item(self.results_table, row_index)
+        if item is None or column != RESULT_ACTION_COLUMN:
+            return
+        if item.kind != Type.Artist:
+            self._download_items(self.video_mode_items([item], self.result_video_only.isChecked()))
+        elif not self.search_in_progress:
+            self._load_artist_children(item, self.backend.artist_tracks, "track")
 
     def _selected_single_artist(self) -> SearchItem | None:
         items = self.selected_result_items()
@@ -1045,9 +1129,8 @@ class MainWindow(QMainWindow):
         self.set_search_results(items, status)
 
     def selected_result_items(self) -> List[SearchItem]:
-        rows = sorted({index.row() for index in self.results_table.selectionModel().selectedRows()})
         items = []
-        for row_index in rows:
+        for row_index in self._selected_rows(self.results_table):
             item = self._row_item(self.results_table, row_index)
             if item is not None:
                 items.append(item)
@@ -1098,7 +1181,7 @@ class MainWindow(QMainWindow):
         """Stage inputs in Links for review instead of downloading on drop."""
         if not values:
             return
-        self._set_find_mode(FIND_MODE_LINKS)
+        self.show_screen("links")
         existing = self.direct_text.toPlainText().rstrip()
         self.direct_text.setPlainText("\n".join(filter(None, [existing, *values])))
         self._set_queue_message(f"Added {self._plural(len(values), 'line')} to Links. Review, then add to the queue.")
@@ -1118,29 +1201,39 @@ class MainWindow(QMainWindow):
         event.acceptProposedAction()
 
     def add_direct_to_queue(self):
-        self._enqueue_items(self.direct_items_from_input())
+        self._finish_direct(self._enqueue_items(self.direct_items_from_input()))
 
     def download_direct(self):
-        if self.download_in_progress:
-            self._set_queue_message("A download is already running.")
-            return
-        items = self._enqueue_items(self.direct_items_from_input())
-        if items:
-            self.start_downloads(items)
+        self._finish_direct(self._download_items(self.direct_items_from_input()))
+
+    def _finish_direct(self, items):
+        message = self._queue_message
+        if items and self._last_added:
+            self.direct_text.clear()
+        self.links_status.setText(message)
+        self.links_status.setToolTip(message)
 
     def download_selected(self):
-        if self.download_in_progress:
-            self._set_queue_message("A download is already running.")
-            return
         items = self.video_mode_items(self.selected_result_items(), self.result_video_only.isChecked())
         if not items:
             self.search_status.setText("Select one or more rows first.")
             return
-        self.start_downloads(self._enqueue_items(items))
+        self._download_items(items)
+
+    def _download_items(self, items):
+        """Download now, or right after the running items when a run is active."""
+        items = self._enqueue_items(items)
+        if items and self.download_in_progress:
+            self._run_requested.update(id(item) for item in items)
+            self._set_queue_message(f"{self._queue_message} · downloads next")
+        elif items:
+            self.start_downloads(items)
+        return items
 
     # ------------------------------------------------------------------ queue
 
     def _enqueue_items(self, items):
+        self._last_added = 0
         if not items:
             return []
         existing = {queue_identity(item): item for item in self.queue if item.status != 'Done'}
@@ -1153,6 +1246,7 @@ class MainWindow(QMainWindow):
                 self.queue.append(item)
                 added += 1
             resolved[key] = existing[key]
+        self._last_added = added
         if added:
             self.refresh_queue_table()
         parts = [f"Added {self._plural(added, 'item')}"] if added else []
@@ -1187,8 +1281,10 @@ class MainWindow(QMainWindow):
         return QUEUE_STATE.get(item.status or "", "queued")
 
     def _set_queue_row(self, row_index: int, item: SearchItem):
-        sorting = self.queue_table.isSortingEnabled()
-        self.queue_table.setSortingEnabled(False)
+        # Switching sorting back on re-sorts everything, so leave it alone while unsorted.
+        sorting = self.queue_table.isSortingEnabled() and self.queue_table.horizontalHeader().sortIndicatorSection() >= 0
+        if sorting:
+            self.queue_table.setSortingEnabled(False)
         percent = 100 if item.status == "Done" else int(item.progress_percent or 0)
         values = [
             self._queue_kind_label(item),
@@ -1202,16 +1298,22 @@ class MainWindow(QMainWindow):
             cell = self.queue_table.item(row_index, col)
             if cell is None:
                 cell = (_SortKeyTableWidgetItem(str(value), percent) if col == 5 else
-                        self._table_cell(value, item if col == 0 else None, muted=col == 0))
+                        self._table_cell(value, item if col == 0 else None))
                 self.queue_table.setItem(row_index, col, cell)
             else:
                 if col == 5:
                     cell.sort_key = percent
-                cell.setText(str(value))
-                if col == 0:
+                if cell.text() != str(value):
+                    cell.setText(str(value))
+                if col == 0 and cell.data(Qt.UserRole) is not item:
                     cell.setData(Qt.UserRole, item)
             cell.setToolTip(str(value))
         state = self._queue_progress_state(item)
+        self.queue_table.item(row_index, 0).setData(GLYPH_ROLE, item.kind.name)
+        title_cell = self.queue_table.item(row_index, 1)
+        title_cell.setData(PROGRESS_STATE_ROLE, state)
+        # Show why an item stopped right in its row, without selecting it.
+        title_cell.setData(SUBTEXT_ROLE, " ".join(item.status_detail.split()) or item.artists)
         self.queue_table.item(row_index, 4).setData(PROGRESS_STATE_ROLE, state)
         self.queue_table.item(row_index, 4).setToolTip(item.status_detail or self._queue_status_text(item))
         self.queue_table.item(row_index, 1).setToolTip('\n'.join(filter(None, [item.title, item.artists])))
@@ -1223,18 +1325,30 @@ class MainWindow(QMainWindow):
             quality_cell.setToolTip(
                 f"Catalog: {item.quality}\nDownloaded: {item.actual_quality or 'not yet resolved'}"
             )
-        self.queue_table.setSortingEnabled(sorting)
+        if sorting:
+            self.queue_table.setSortingEnabled(True)
 
     def refresh_queue_table(self):
+        selected = {id(self._row_item(self.queue_table, index)) for index in self._selected_rows(self.queue_table)}
+        self.queue_table.clearSelection()
         self.queue_table.setSortingEnabled(False)
         self.queue_table.setRowCount(len(self.queue))
         for row_index, item in enumerate(self.queue):
             self._set_queue_row(row_index, item)
         self.queue_table.setSortingEnabled(True)
-        self.queue_empty.set_visible(not self.queue)
+        self._apply_queue_filter()
+        self._select_queue_items(selected)
         self._queue_message = ""
         self.update_queue_actions()
         self._save_queue()
+
+    def _select_queue_items(self, selected):
+        """Keep the same items selected when their rows have moved."""
+        selection = self.queue_table.selectionModel()
+        for row_index in range(self.queue_table.rowCount() if selected else 0):
+            if id(self._row_item(self.queue_table, row_index)) in selected:
+                selection.select(self.queue_table.model().index(row_index, 0),
+                                 QItemSelectionModel.Select | QItemSelectionModel.Rows)
 
     def _save_queue(self):
         try:
@@ -1243,15 +1357,37 @@ class MainWindow(QMainWindow):
             self._set_queue_message(f"Unable to save queue: {redact(error)}")
 
     def _refresh_queue_row(self, item: SearchItem):
-        for row_index in range(self.queue_table.rowCount()):
-            if self._row_item(self.queue_table, row_index) is item:
-                self._set_queue_row(row_index, item)
-                break
+        self._draw_queue_item(item)
+        if self.queue_filter.current_index():
+            self._apply_queue_filter()
         self._update_queue_summary()
 
+    def _draw_queue_item(self, item: SearchItem):
+        # Updates arrive many times a second for one row; look there first.
+        rows = range(self.queue_table.rowCount())
+        for row_index in chain((self._active_row,) if self._active_row in rows else (), rows):
+            if self._row_item(self.queue_table, row_index) is item:
+                self._active_row = row_index
+                self._set_queue_row(row_index, item)
+                return
+
+    def _queue_filter_changed(self, _index: int):
+        self._apply_queue_filter()
+        self.update_queue_actions()
+
+    def _apply_queue_filter(self):
+        wanted = QUEUE_FILTERS[self.queue_filter.current_index()][1]
+        shown = 0
+        for row_index in range(self.queue_table.rowCount()):
+            item = self._row_item(self.queue_table, row_index)
+            visible = wanted is None or (item.status or "Queued") in wanted
+            self.queue_table.setRowHidden(row_index, not visible)
+            shown += visible
+        self.queue_empty.set_text("Nothing matches this filter." if self.queue else QUEUE_EMPTY)
+        self.queue_empty.set_visible(not shown)
+
     def remove_selected_queue_items(self):
-        rows = sorted({index.row() for index in self.queue_table.selectionModel().selectedRows()})
-        selected_ids = {id(self._row_item(self.queue_table, row)) for row in rows}
+        selected_ids = {id(self._row_item(self.queue_table, index)) for index in self._selected_rows(self.queue_table)}
         self._remove_queue_items(lambda item: id(item) in selected_ids)
 
     def clear_queue(self):
@@ -1296,7 +1432,7 @@ class MainWindow(QMainWindow):
         return [item for item in list(self.queue) if (item.status or "Queued") == "Queued"]
 
     def failed_queue_items(self) -> List[SearchItem]:
-        return [item for item in self.queue if item.status in ('Failed', 'Partial', 'Interrupted', 'Cancelled')]
+        return [item for item in self.queue if item.status in PROBLEM_STATUSES]
 
     def start_queue_download(self):
         if self.download_in_progress:
@@ -1338,13 +1474,21 @@ class MainWindow(QMainWindow):
             return
         self.download_in_progress = True
         self._cancel_requested = False
-        self.update_action_states()
-        self._set_queue_message(f"Downloading {self._plural(len(items), 'item')}…")
-        self.download_log.append("Starting downloads")
         existing_jobs = {id(item) for item in self.queue}
-        worker = DownloadWorker(self.backend, items, more_items=lambda: [
-            item for item in self._live_queued_items() if id(item) not in existing_jobs
-        ])
+        requested = self._run_requested = set()
+        first = {id(item) for item in items}
+        self._run_finished = set()
+
+        def added_items():
+            live = {id(item) for item in self._live_queued_items()} - existing_jobs
+            return [item for item in list(self.queue) if id(item) in live or id(item) in requested]
+
+        self._run_items = lambda: [item for item in self.queue if id(item) in first
+                                   or id(item) not in existing_jobs or id(item) in requested]
+        self._set_queue_message("")
+        self.update_action_states()
+        self.download_log.append("Starting downloads")
+        worker = DownloadWorker(self.backend, items, more_items=added_items)
         self.download_worker = worker
         worker.signals.log.connect(self.append_download_log)
         worker.signals.item_status.connect(self._set_queue_item_status)
@@ -1358,32 +1502,40 @@ class MainWindow(QMainWindow):
     def _downloads_completed(self, items):
         partial = sum(item.status == 'Partial' for item in items)
         if partial:
-            self._set_queue_message(f"Finished; {self._plural(partial, 'item')} needs attention. Select a row for details.")
-            self.log_toggle.setChecked(True)
+            self._set_queue_message(f"Finished; {self._plural(partial, 'item')} needs attention.")
         else:
-            self._set_queue_message("Downloads finished")
+            self._set_queue_message("")
 
     def _download_finished(self):
         self.download_in_progress = False
         self.download_worker = None
+        # Anything asked for in the last moments of the run still gets downloaded.
+        missed = [item for item in self.queue if id(item) in self._run_requested and item.status == "Queued"]
+        self._run_requested = set()
+        self._run_items = None
         if self._cancel_requested:
+            missed = []
             self._cancel_requested = False
             self._set_queue_message("Downloads cancelled")
         self.update_action_states()
         self._save_queue()
         if self._close_pending:
             self.close()
+        elif missed:
+            self.start_downloads(missed)
 
     def cancel_downloads(self):
         if self.download_worker is None:
             return
         self._cancel_requested = True
         self.download_worker.cancel()
-        self.cancel_queue_button.setEnabled(False)
+        self.update_queue_actions()
         self._set_queue_message("Cancelling; partial transfers will be kept for retry.")
 
     def _set_queue_item_status(self, item, status: str):
         item.status = status
+        if status not in ("Queued", "Downloading"):
+            self._run_finished.add(id(item))
         if status == "Done":
             item.progress_percent = 100
             item.progress_label = ""
@@ -1407,7 +1559,8 @@ class MainWindow(QMainWindow):
         item.progress_percent = queue_progress_percent(snapshot)
         item.actual_quality = snapshot.get("actual_quality", item.actual_quality)
         if item.status == "Downloading":
-            self._refresh_queue_row(item)
+            self._draw_queue_item(item)
+            self._show_run_progress(item)
 
     def append_download_log(self, text: str):
         scrollbar = self.download_log.verticalScrollBar()
@@ -1424,8 +1577,6 @@ class MainWindow(QMainWindow):
     def show_download_error(self, message: str):
         message = redact(message)
         self._set_queue_message(message)
-        if not self.log_toggle.isChecked():
-            self.log_toggle.setChecked(True)
         self.append_download_log(message + '\n')
 
     # ---------------------------------------------------------- action states
@@ -1437,7 +1588,11 @@ class MainWindow(QMainWindow):
         self.update_queue_actions()
         self.pages["settings"].setEnabled(not (self.download_in_progress or self._account_busy
                                               or self.login_polling or self._device_request_inflight))
-        self.pages["account"].setEnabled(not (self.download_in_progress or self._account_busy))
+        # Updates stay available: they download without touching the running app.
+        for card in (self.session_card, self.login_card, self.maintenance_card):
+            card.setEnabled(not (self.download_in_progress or self._account_busy))
+        self.updates.set_downloads_running(self.download_in_progress)
+        self._update_notice()
 
     def eventFilter(self, watched, event):  # noqa: N802 - Qt naming
         if event.type() == QEvent.Resize:
@@ -1445,21 +1600,26 @@ class MainWindow(QMainWindow):
             if watched is self.results_table.viewport():
                 self.results_table.setColumnHidden(5, width < 820)
                 self.results_table.setColumnHidden(4, width < 680)
-            elif watched is self.queue_table.viewport():
-                self.queue_table.setColumnHidden(2, width < 760)
+            elif watched is self.queue_table.viewport() and (width < 860) != self._queue_compact:
+                # Only on crossing the line, so columns the user resized stay put.
+                self._queue_compact = not self._queue_compact
+                fix_columns(self.queue_table, QUEUE_COLUMNS_COMPACT if self._queue_compact else QUEUE_COLUMNS)
         return super().eventFilter(watched, event)
 
     def update_search_action(self):
         busy = self.search_in_progress
         self.search_button.setText("Cancel" if busy else "Search")
-        self.search_button.setToolTip("Cancel the current search." if busy else "Search TIDAL for the selected content type.")
+        self.search_button.setToolTip("Cancel the current search." if busy else "Search TIDAL  (Enter)")
         self.search_button.setEnabled(not self._search_cancel_requested and
                                       (busy or bool(self.search_text.text().strip())))
+        self.search_type.setEnabled(not busy)
 
     def update_direct_actions(self):
         has_input = bool(self.direct_text.toPlainText().strip())
         self.direct_queue_button.setEnabled(has_input)
-        self.direct_download_button.setEnabled(has_input and not self.download_in_progress)
+        self.direct_download_button.setEnabled(has_input)
+        if has_input:
+            self.links_status.setText("")
 
     def update_result_actions(self):
         selected = self.selected_result_items()
@@ -1471,8 +1631,10 @@ class MainWindow(QMainWindow):
             widget.setVisible(single_artist)
             widget.setEnabled(single_artist and not self.search_in_progress)
         self.add_queue_button.setEnabled(has_selection)
-        self.download_now_button.setEnabled(has_selection and not self.download_in_progress)
-        self.selection_label.setText(f"{self._plural(len(selected), 'row')} selected" if has_selection else "")
+        self.result_video_only.setEnabled(has_selection)
+        self.download_now_button.setEnabled(has_selection)
+        self.selection_label.setText(f"{len(selected)} selected" if has_selection else
+                                     "Select rows to download them together" if self.results else "")
 
     def video_mode_items(self, items: List[SearchItem], video_only: bool) -> List[SearchItem]:
         return [queue_item(item, video_only) for item in items]
@@ -1499,28 +1661,102 @@ class MainWindow(QMainWindow):
                 parts.append(f'<span style="color:{color}">{text}</span>' if color else text)
         if self._queue_message:
             parts.append(f'<span style="color:{TOKENS["text_secondary"]}">{escape(self._queue_message)}</span>')
-        self.queue_status.setText("&nbsp;·&nbsp;".join(parts))
+        self._update_activity(counts)
+        self.queue_status.setText("&nbsp;·&nbsp;".join(parts)
+                                  or ("You can keep using Tidekeeper." if self._activity_page == "account" else
+                                      "Search for something, or add links, to get started."))
         self.queue_status.setToolTip(' · '.join(f'{count} {status.lower()}' for status, count in counts.items())
                                      + ('\n' + self._queue_message if self._queue_message else ''))
 
+    def _run_progress(self):
+        """Finished count, total and overall percent for the current run."""
+        items = self._run_items() if self._run_items else self.queue
+        percents = [100 if id(item) in self._run_finished else
+                    item.progress_percent if item.status == "Downloading" else 0 for item in items]
+        finished = sum(id(item) in self._run_finished for item in items)
+        self._run_totals = finished, len(items)
+        return finished, len(items), int(sum(percents) / len(percents)) if percents else 0
+
+    def _show_run_progress(self, active: SearchItem):
+        """Move the overall bar without counting the whole queue again."""
+        finished, total = self._run_totals
+        if self.download_in_progress and total:
+            self._show_run_percent(finished, total, int((finished * 100 + active.progress_percent) / total))
+
+    def _show_run_percent(self, finished: int, total: int, percent: int):
+        self.activity_percent.setText(f"{finished} of {total} · {percent}%")
+        self.activity_progress.set_progress(percent)
+        self.setWindowTitle(f"{percent}% · Tidekeeper")
+
+    def _update_activity(self, counts):
+        """Sum up what is happening for the activity bar and the sidebar."""
+        problems = sum(counts[status] for status in PROBLEM_STATUSES)
+        waiting = counts["Queued"] + counts["Downloading"]
+        running = self.download_in_progress
+        updating = not running and self.updates.state in ("downloading", "installing")
+        self._activity_page = "account" if updating else "downloads"
+        self.activity_bar.setToolTip("See the update" if updating else "Open Downloads")
+        if running:
+            active = next((item for item in self.queue if item.status == "Downloading"), None)
+            title = ("Cancelling…" if self._cancel_requested else
+                     f"Downloading {active.title}" if active else "Starting downloads…")
+            glyph, color = "download", TOKENS["accent"]
+        elif updating:
+            title = ("Downloading" if self.updates.state == "downloading" else "Installing") + \
+                f" Tidekeeper {self.updates.release.version}"
+            glyph, color = "update", TOKENS["accent"]
+        elif waiting:
+            title, glyph, color = f"{self._plural(waiting, 'item')} ready to download", "download", TOKENS["accent"]
+        elif problems:
+            title = f"{self._plural(problems, 'item')} did not finish"
+            glyph, color = "alert", TOKENS["danger"]
+        elif counts["Done"]:
+            title, glyph, color = "All downloads finished", "check", TOKENS["success"]
+        else:
+            title, glyph, color = "Nothing to download yet", "download", TOKENS["muted"]
+        self.activity_title.setText(title)
+        self.activity_tile.set_state(glyph, color)
+        measured = running or (updating and self.updates.state == "downloading")
+        self.activity_percent.setVisible(measured)
+        self.activity_progress.setVisible(measured)
+        if running:
+            self._show_run_percent(*self._run_progress())
+        else:
+            self.setWindowTitle("Tidekeeper")
+            if measured:
+                self.activity_percent.setText(f"{self.updates.percent}%")
+                self.activity_progress.set_progress(self.updates.percent)
+        pending = waiting or problems
+        self.downloads_toggle.set_badge(str(pending) if pending else "",
+                                        TOKENS["accent"] if waiting else TOKENS["danger"])
+        totals = (len(self.queue), waiting, counts["Done"], problems)
+        for segment, (name, _), count in zip(self.queue_filter.buttons, QUEUE_FILTERS, totals):
+            segment.setText(f"{name}  {count}" if count else name)
+
     def update_queue_actions(self):
         has_queue = bool(self.queue)
-        has_selection = bool(self.queue_table.selectionModel().selectedRows())
+        selected = self._selected_rows(self.queue_table)
+        has_selection = bool(selected)
+        has_done = any(item.status == 'Done' for item in self.queue)
         has_failed = bool(self.failed_queue_items())
         has_pending = bool(self.pending_queue_items())
         self.remove_queue_button.setEnabled(has_selection and not self.download_in_progress)
+        idle = not self.download_in_progress
+        self.remove_queue_button.setVisible(has_selection and idle)
+        self.clear_done_button.setVisible(has_done and idle)
+        self.clear_queue_button.setVisible(has_queue and idle)
         self.clear_queue_button.setEnabled(has_queue and not self.download_in_progress)
-        self.clear_done_button.setEnabled(any(item.status == 'Done' for item in self.queue) and not self.download_in_progress)
-        self.undo_queue_button.setVisible(bool(self._removed_queue_items))
+        self.clear_done_button.setEnabled(has_done and not self.download_in_progress)
+        self.undo_queue_button.setVisible(bool(self._removed_queue_items) and idle)
         self.undo_queue_button.setEnabled(bool(self._removed_queue_items) and not self.download_in_progress)
         self.retry_failed_button.setEnabled(has_failed and not self.download_in_progress)
-        self.retry_failed_button.setVisible(has_failed)
+        self.retry_failed_button.setVisible(has_failed and idle)
         self.cancel_queue_button.setEnabled(self.download_in_progress and not self._cancel_requested)
         self.cancel_queue_button.setVisible(self.download_in_progress)
         self.start_queue_button.setEnabled(has_pending and not self.download_in_progress)
-        self.start_queue_button.setText('Resume' if has_pending and not self._live_queued_items() else 'Start')
-        selected = self.queue_table.selectionModel().selectedRows()
-        item = self._row_item(self.queue_table, selected[0].row()) if len(selected) == 1 else None
+        self.start_queue_button.setVisible(has_pending and not self.download_in_progress)
+        self.start_queue_button.setText('Resume' if has_pending and not self._live_queued_items() else 'Start downloads')
+        item = self._row_item(self.queue_table, selected[0]) if len(selected) == 1 else None
         detail = item.status_detail if item is not None else ''
         self.queue_detail.setText(detail)
         self.queue_detail.setToolTip(detail)
@@ -1576,6 +1812,7 @@ class MainWindow(QMainWindow):
         dirty = values != self._saved_settings_values
         self.save_settings_button.setEnabled(dirty)
         self.settings_toggle.setText('Settings •' if dirty else 'Settings')
+        self.reload_settings_button.setText('Discard changes' if dirty else 'Reload')
         if dirty:
             client_changed = values['apiKeyIndex'] != self._saved_settings_values['apiKeyIndex']
             self.settings_status.setText('Unsaved changes')
@@ -1599,6 +1836,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Open folder failed", str(exc))
             return
         self.settings_status.setText(f"Opened {opened}")
+        self._set_queue_message(f"Opened {opened}")
 
     def selected_priority_order(self) -> List[str]:
         data = self.priority_preset.currentData()
@@ -1611,7 +1849,7 @@ class MainWindow(QMainWindow):
 
     def _update_priority_preview(self):
         order = self.selected_priority_order() or [self.audio_quality.currentData()]
-        self.priority_preview.setText("Try: " + " → ".join(name for name in order if name))
+        self.priority_preview.setText("Tries " + ", then ".join(name for name in order if name) + ".")
         self.priority_preset.setToolTip(self.priority_preview.text())
 
     def selected_quality_then_lower(self) -> List[str]:
@@ -1706,11 +1944,21 @@ class MainWindow(QMainWindow):
         meta = f"{status.country_code or 'Unknown region'} · {status.expiry_summary}" if signed_in else ""
         self.session_meta.setText(meta)
         self.session_meta.setVisible(bool(meta))
-        self.session_toggle.setIcon(dot_icon(color))
-        self.session_toggle.setText(status.label)
-        self.session_toggle.setToolTip(meta or "Sign in to search and download.")
+        self._signed_in = signed_in
+        self.session_toggle.setText("Account" if signed_in else "Sign in")
+        self.session_toggle.setToolTip(f"{status.label}\n{meta}" if signed_in else "Sign in to search and download.")
+        self.session_toggle.set_badge("" if signed_in else "!", TOKENS["warning"])
+        self._login_expired = signed_in and getattr(status, "expires_label", "") == "Expired"
+        self._update_login_card()
+        self._update_notice()
         self.logout_button.setEnabled(signed_in)
         self.refresh_login_button.setEnabled(signed_in)
+
+    def _update_login_card(self):
+        """Offer sign-in only when it is useful, or already under way."""
+        self.session_card.setVisible(self._signed_in)
+        self.login_card.setVisible(not self._signed_in or self._login_expired or self.login_polling
+                                   or self._device_request_inflight)
 
     def on_auth_result(self, status):
         """Refresh the account panel after a login/refresh worker succeeds."""
@@ -1738,7 +1986,6 @@ class MainWindow(QMainWindow):
     def _account_action_finished(self):
         self._account_busy = False
         self.token_login_button.setEnabled(True)
-        self.update_button.setEnabled(True)
         self.refresh_auth_status()
         self.update_action_states()
 
@@ -1779,6 +2026,7 @@ class MainWindow(QMainWindow):
         self.login_code_label.setText(code)
         self.login_code_label.setVisible(bool(code))
         self.login_challenge.setVisible(bool(url))
+        self.open_login_button.setVisible(bool(url))
 
     def _device_login_started(self, challenge):
         code = getattr(challenge, "user_code", "") or ""
@@ -1801,10 +2049,12 @@ class MainWindow(QMainWindow):
         self._device_request_inflight = False
         self._device_login_worker = None
         self.device_login_button.setEnabled(True)
-        self.device_login_button.setText('Start device login')
+        self.device_login_button.setText(DEVICE_LOGIN_TEXT)
         self.login_challenge.hide()
+        self.open_login_button.hide()
         if message:
             self.account_log.append(message)
+        self._update_login_card()
         self.update_action_states()
 
     def _device_login_error(self, message: str):
@@ -1865,11 +2115,15 @@ class MainWindow(QMainWindow):
         self.start_worker(worker)
 
     def _worker_must_finish_on_close(self, worker):
-        return getattr(worker, 'fn', None) in (self.backend.update_app, self.backend.revoke_session)
+        return getattr(worker, 'fn', None) in (self.backend.install_with_pip, self.backend.revoke_session)
 
     def closeEvent(self, event):
+        if self._handover is not None:
+            # The new version is opening; this window closes itself in a moment.
+            event.ignore()
+            return
         self._close_pending = True
-        updating = any(getattr(worker, 'fn', None) == self.backend.update_app for worker in self.active_workers)
+        updating = any(getattr(worker, 'fn', None) == self.backend.install_with_pip for worker in self.active_workers)
         if updating:
             message = 'Closing after the update finishes. Please keep Tidekeeper open while installed files are replaced.'
         elif self.download_in_progress:
@@ -1898,7 +2152,11 @@ class MainWindow(QMainWindow):
         if self.active_workers:
             event.ignore()
             return
-        self._save_queue()
+        if self._handed_over:
+            # The new version owns the queue now. Closing a hidden window does not end the app.
+            QTimer.singleShot(0, QApplication.quit)
+        else:
+            self._save_queue()
         event.accept()
 
     def login_with_token(self):
@@ -1922,7 +2180,7 @@ class MainWindow(QMainWindow):
 
     def run_doctor(self):
         # One check at a time: repeated clicks used to start parallel token checks.
-        self.account_log.append("Running doctor…")
+        self.account_log.append("Checking your setup…")
         self.doctor_button.setEnabled(False)
         worker = TaskWorker(self.backend.run_doctor)
         worker.signals.result.connect(lambda output: self.account_log.append(output.strip()))
@@ -1930,15 +2188,64 @@ class MainWindow(QMainWindow):
         worker.signals.finished.connect(lambda: self.doctor_button.setEnabled(True))
         self.start_worker(worker)
 
-    def update_tidekeeper(self, include_gui: bool = True):
-        if self._account_busy:
+    # ---------------------------------------------------------------- updates
+
+    def show_updates(self):
+        self.show_screen("account")
+        self.account_scroll.ensureWidgetVisible(self.updates)
+
+    def _open_activity(self):
+        if self._activity_page == "account":
+            self.show_updates()
+        else:
+            self.show_screen("downloads")
+
+    def _update_changed(self):
+        text = self.updates.sidebar_text
+        self.update_toggle.setText(text)
+        self.update_toggle.setVisible(bool(text))
+        self._update_notice()
+        self._update_queue_summary()
+
+    def _dismiss_update_notice(self):
+        self.updates.dismissed = True
+        self._update_notice()
+
+    def restart_for_update(self):
+        """Open the updated app, and close this one once its window is up."""
+        if self.updates.state != "ready" or self.download_in_progress or self._account_busy:
             return
-        self.account_log.append("Updating Tidekeeper…")
-        self.update_button.setEnabled(False)
-        worker = TaskWorker(self.backend.update_app, include_gui)
-        worker.signals.result.connect(lambda output: self.account_log.append(output.strip()))
-        worker.signals.error.connect(self.account_log.append)
-        self._start_account_action(worker)
+        self._save_queue()
+        self.updates.restarting()
+        try:
+            self._handover = self.backend.restart_into_update(self.updates.staged)
+        except (UpdateError, OSError) as error:
+            self.updates.restart_failed(f"The update could not be installed: {redact(error)}")
+            return
+        self.shutdown_notice.setText(f"Opening Tidekeeper {self.updates.release.version}…")
+        self.shutdown_notice.show()
+        self.body.setEnabled(False)
+        self._handover_timer.start()
+
+    def _watch_handover(self):
+        state = self._handover.state()
+        if state == "waiting":
+            return
+        self._handover_timer.stop()
+        handover, self._handover = self._handover, None
+        if state == "ready":
+            self._handed_over = True
+            self.hide()
+            self.close()
+            return
+        message = "The new version did not open, so you are still using the previous one."
+        try:
+            handover.undo()
+        except OSError as error:
+            message = f"The previous version could not be put back ({redact(error)}). Download it from {RELEASES_URL}"
+        self.shutdown_notice.hide()
+        self.body.setEnabled(True)
+        self.updates.restart_failed(message)
 
     # ------------------------------------------------------------------- demo
 
@@ -1962,16 +2269,10 @@ class MainWindow(QMainWindow):
                     item.status_detail = "The connection timed out. Retry this item when the connection is available."
             self.refresh_queue_table()
             self.queue_table.selectRow(0)
-            self.log_toggle.setChecked(True)
             self.download_log.setPlainText(
                 "\n".join(f"Queued {item.title} - waiting for download slot" for item in self.queue) + "\n"
             )
-        self._show_login_challenge("https://login.tidal.com/DEMO-CODE", "DEMO-CODE")
-        self.account_log.setPlainText(
-            self.backend.run_doctor()
-            + "\n"
-            + "\n".join(f"History {index + 1:02d}: token and client checks passed" for index in range(20))
-        )
+        self.account_log.setPlainText(self.backend.run_doctor())
 
 
 def configure_application_theme(app: QApplication):
@@ -2003,7 +2304,8 @@ def configure_application_theme(app: QApplication):
         hints.setColorScheme(Qt.ColorScheme.Dark)
 
 
-def run_app(backend: TidekeeperBackend):
+def build_window(backend: TidekeeperBackend) -> MainWindow:
+    """Create the application and its window without showing it."""
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Tidekeeper")
     app.setApplicationDisplayName("Tidekeeper")
@@ -2018,5 +2320,16 @@ def run_app(backend: TidekeeperBackend):
     backend.initialize()
     window = MainWindow(backend)
     window.setWindowIcon(icon)
+    return window
+
+
+def run_app(backend: TidekeeperBackend):
+    window = build_window(backend)
     window.show()
-    return app.exec()
+    # Once the window is really up, the version that opened it can close.
+    QTimer.singleShot(0, signal_ready)
+    QTimer.singleShot(10_000, clean_up)
+    window.updates.start_automatic_checks()
+    code = QApplication.instance().exec()
+    window.updates.finish_on_exit(window._handed_over)
+    return code

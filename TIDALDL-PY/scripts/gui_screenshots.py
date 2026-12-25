@@ -55,7 +55,7 @@ def _validate_interactions(window) -> list[str]:
     window.direct_text.clear()
     if window.direct_queue_button.isEnabled() or window.direct_download_button.isEnabled():
         failures.append("links: direct actions are enabled without input")
-    window.direct_text.setText("https://tidal.com/browse/track/70973230")
+    window.direct_text.setPlainText("https://tidal.com/browse/track/70973230")
     if not window.direct_queue_button.isEnabled() or not window.direct_download_button.isEnabled():
         failures.append("links: direct actions are disabled with input")
     window.direct_video_only.setChecked(True)
@@ -64,12 +64,11 @@ def _validate_interactions(window) -> list[str]:
         failures.append("links: direct videos-only checkbox is not applied")
     window.direct_video_only.setChecked(False)
 
-    window.show_screen("settings")
-    if not window.inspector.isVisible() or not window.settings_toggle.isChecked():
-        failures.append("inspector: settings toggle does not open the inspector")
-    window.show_screen("workspace")
-    if window.inspector.isVisible() or window.settings_toggle.isChecked() or window.session_toggle.isChecked():
-        failures.append("inspector: workspace does not close the inspector")
+    for screen, widget in window.nav.items():
+        widget.click()
+        if window.screen != screen or not window.pages[screen].isVisible() or not widget.isChecked():
+            failures.append(f"navigation: {screen} does not open")
+    window.show_screen("search")
 
     if window.results:
         window.results_table.clearSelection()
@@ -126,6 +125,7 @@ def main() -> int:
     os.environ["TIDEKEEPER_GUI_DEMO"] = "1"
 
     try:
+        from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
         from tidal_dl.gui_app.backend import DemoBackend
         from tidal_dl.gui_app.main_window import MainWindow, SCREEN_ORDER, configure_application_theme
@@ -149,7 +149,17 @@ def main() -> int:
     window.refresh_settings()
     window.prepare_demo_state()
     app.processEvents()
+    for table in (window.results_table, window.queue_table):
+        table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
+    window.queue_table.clearSelection()
+    window._run_finished = {id(item) for item in window.queue if item.status in ("Done", "Failed")}
     for screen in SCREEN_ORDER:
+        # The demo queue has a moving item, so show the window as it looks mid-run.
+        window.download_in_progress = screen in ("search", "links", "downloads")
+        if not window.download_in_progress:
+            for item in window.queue:
+                item.status = "Queued" if item.status == "Downloading" else item.status
+        window.update_action_states()
         window.show_screen(screen)
         app.processEvents()
         if screen == "account":
@@ -160,10 +170,6 @@ def main() -> int:
                 time.sleep(0.01)
             if window._supporters_loading:
                 failures.append("account: supporter refresh did not finish")
-            account_scroll = window.pages["account"].widget(0)
-            scroll_bar = account_scroll.verticalScrollBar()
-            scroll_bar.setValue(scroll_bar.maximum())
-            app.processEvents()
         pixmap = window.grab()
         image = pixmap.toImage()
         target = output / f"{screen}.png"
@@ -173,6 +179,7 @@ def main() -> int:
         if not _is_nonblank(image):
             failures.append(f"{screen}: screenshot looks blank or undersized")
 
+    window.download_in_progress = False
     window.close()
     app.quit()
 

@@ -22,7 +22,7 @@ maintained fork of
   files are skipped.
 - **Runs everywhere.** Windows, macOS, Linux, Android (Termux), and Docker.
 
-![Tidekeeper desktop app with search results and a download queue](docs/screenshots/workspace.png)
+![Tidekeeper desktop app with search results and a download in progress](docs/screenshots/search.png)
 
 ## Install
 
@@ -59,7 +59,7 @@ Videos need it, and it saves lossless audio as `.flac` instead of `.m4a`.
 ## Quick start
 
 1. **Sign in.** Run `tidekeeper`, or open `tidekeeper-gui` and click
-   **Signed out** → **Start device login**. Open the link it shows and approve
+   **Sign in**. Open the link it shows and approve
    the sign-in. The session is saved, so this is usually a one-time step.
 2. **Download.** Paste a TIDAL link at the terminal prompt, or run:
 
@@ -67,8 +67,8 @@ Videos need it, and it saves lossless audio as `.flac` instead of `.m4a`.
    tidekeeper -l "https://tidal.com/browse/album/123456"
    ```
 
-   In the desktop app, search for something or paste links in **Links**, then
-   click **Download now**.
+   In the desktop app, search for something or paste links in **Add links**, then
+   click **Download**.
 
 Downloads go to a `download` folder inside the directory you start Tidekeeper
 from (`Download/Tidekeeper` on Android, `/downloads` in Docker). To choose a
@@ -109,27 +109,33 @@ them.
 
 ## Desktop app
 
-Search the catalog or paste links, then build a queue. **Download now** starts
-right away, and **Add to queue** lets you line up several downloads before you
-click **Start**. You can drag links from a browser, or list files from your file
+The sidebar has five pages: **Search**, **Add links**, **Downloads**, **Settings**
+and **Account**. The bar along the bottom stays on every page and shows what is
+downloading, how far along it is, and the button to start or cancel.
+
+**Download** starts right away, or joins the current run if one is going.
+**Add to queue** lets you line up several downloads before you click **Start
+downloads**. You can also drag links from a browser, or list files from your file
 manager, onto the window.
 
-Select a queue row to see why it failed. **Retry incomplete** downloads only the
-items that did not finish. Settings apply to the next download; click **Save** to
-keep them after a restart.
+If something fails, **Downloads** shows the reason under its title. **Retry
+incomplete** downloads only the items that did not finish. Settings apply to the
+next download; click **Save settings** to keep them after a restart.
 
 | Shortcut | Action |
 | --- | --- |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
+| <kbd>Ctrl</kbd>+<kbd>L</kbd> | Add links |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> | Downloads |
+| <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
 | <kbd>Enter</kbd> | Add selected results to the queue |
 | <kbd>Delete</kbd> | Remove selected queue items |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the last removal |
-| <kbd>Ctrl</kbd>+<kbd>,</kbd> | Open Settings |
-| <kbd>Esc</kbd> | Close the side panel |
+| <kbd>Esc</kbd> | Leave Settings or Account |
 
-| Settings | Account |
+| Downloads | Settings |
 | --- | --- |
-| ![Settings panel](docs/screenshots/settings.png) | ![Account panel](docs/screenshots/account.png) |
+| ![Downloads page](docs/screenshots/downloads.png) | ![Settings page](docs/screenshots/settings.png) |
 
 ## Quality and files
 
@@ -170,13 +176,27 @@ file exists.
 
 ## Update
 
+The desktop app looks for a new version once a day and shows **Update available**
+in the sidebar. Click it to see what is new, then **Update now**. When it is ready,
+restart straight away or carry on: closing the app also finishes the update.
+Music downloads are never interrupted.
+
+From a terminal:
+
 ```bash
 tidekeeper --update       # terminal
-tidekeeper --update-gui   # desktop app and terminal (or click Update in Account)
+tidekeeper --update-gui   # pip installs: desktop app and terminal
 ```
 
-Standalone apps can't update themselves. Download the new version from the
-[releases page](https://github.com/OpenNerdz/tidekeeper/releases/latest).
+The downloadable apps fetch updates only from this project's GitHub releases,
+check them against the published checksum, and start the new version once as a test
+before replacing the old one. If the new version does not open, the old one is put
+back. pip installs update through pip and go back if the new version does not start.
+
+To turn off the daily check, use **Settings → General → Check for updates**.
+
+Apps downloaded before this feature can't update themselves. Download the
+[latest release](https://github.com/OpenNerdz/tidekeeper/releases/latest) once.
 
 ## Troubleshooting
 

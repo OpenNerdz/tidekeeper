@@ -1,7 +1,10 @@
 """Tags, album info files, and metadata repair."""
 
 import tempfile
+import time
 import unittest
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -63,6 +66,37 @@ class AlbumInfoTests(unittest.TestCase):
                 mock.patch.object(download.Printf, "err") as err:
             self.assertFalse(download.downloadAlbumInfo(self._album(1), [_track("One", 1, 1)]))
         self.assertIn("AlbumInfo.txt", err.call_args[0][0])
+
+
+class SharedArtworkTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(download, '_artwork_cache', OrderedDict())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_parallel_tracks_fetch_one_cover_once(self):
+        def fetch(*args, **kwargs):
+            time.sleep(0.05)
+            return FakeResponse(b'cover')
+
+        with mock.patch.object(download, '_httpRequest', side_effect=fetch) as request, \
+                mock.patch.object(download, 'response_bytes', return_value=b'cover'), \
+                ThreadPoolExecutor(8) as pool:
+            covers = list(pool.map(download._artworkBytes, ['https://example.test/a.jpg'] * 8))
+        self.assertEqual(covers, [b'cover'] * 8)
+        request.assert_called_once()
+
+    def test_failed_cover_is_fetched_again_and_old_covers_are_dropped(self):
+        with mock.patch.object(download, '_httpRequest', return_value=mock.Mock()), \
+                mock.patch.object(download, 'response_bytes', side_effect=[OSError('offline'), b'cover']):
+            with self.assertRaises(OSError):
+                download._artworkBytes('https://example.test/a.jpg')
+            self.assertEqual(download._artworkBytes('https://example.test/a.jpg'), b'cover')
+        with mock.patch.object(download, '_httpRequest', return_value=mock.Mock()), \
+                mock.patch.object(download, 'response_bytes', return_value=b'other'):
+            for number in range(10):
+                download._artworkBytes(f'https://example.test/{number}.jpg')
+        self.assertEqual(len(download._artwork_cache), download.ARTWORK_CACHE_SIZE)
 
 
 class MetadataRepairTests(TransferFixture, unittest.TestCase):

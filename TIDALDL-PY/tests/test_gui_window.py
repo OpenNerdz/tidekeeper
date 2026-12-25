@@ -21,13 +21,12 @@ class GuiDropAndDoctorTests(unittest.TestCase):
 
     def setUp(self):
         from tidal_dl.gui_app.backend import DemoBackend
-        from tidal_dl.gui_app.main_window import FIND_MODE_LINKS, MainWindow
+        from tidal_dl.gui_app.main_window import MainWindow
 
         self.saved = copy.deepcopy(SETTINGS.__dict__)
         backend = DemoBackend()
         backend.initialize()
         self.window = MainWindow(backend)
-        self.links_mode = FIND_MODE_LINKS
 
     def tearDown(self):
         self.window.close()
@@ -44,7 +43,7 @@ class GuiDropAndDoctorTests(unittest.TestCase):
 
         self.window.direct_text.setPlainText("123")
         self.window.append_direct_inputs(values)
-        self.assertEqual(self.window.find_stack.currentIndex(), self.links_mode)
+        self.assertEqual(self.window.screen, "links")
         self.assertEqual(self.window.direct_text.toPlainText().splitlines(),
                          ["123", "https://tidal.com/browse/album/1", "/tmp/list.txt"])
         self.assertEqual(self.window.queue, [])
@@ -81,7 +80,7 @@ class BrandIconTests(unittest.TestCase):
     def test_brand_icon_renders_platform_sizes(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         QApplication.instance() or QApplication([])
-        from tidal_dl.gui_app.widgets import brand_icon
+        from tidal_dl.gui_app.brand import brand_icon
 
         icon = brand_icon()
         self.assertFalse(icon.isNull())

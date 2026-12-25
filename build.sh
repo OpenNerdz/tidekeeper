@@ -27,9 +27,11 @@ python -m PyInstaller --workpath .pyinstaller-work -F tidal_dl/__main__.py -n ti
 ./dist/tidekeeper --help
 
 GUI_FLAGS=()
-if [[ "${OSTYPE:-}" != linux* ]]; then
-  GUI_FLAGS+=(--windowed)
-fi
+case "${OSTYPE:-}" in
+  linux*) ;;
+  darwin*) GUI_FLAGS+=(--windowed --icon "$ROOT_DIR/assets/tidekeeper.icns") ;;
+  *) GUI_FLAGS+=(--windowed --icon ../assets/tidekeeper.ico) ;;
+esac
 python -m PyInstaller --workpath .pyinstaller-work -F "${GUI_FLAGS[@]}" \
   --add-data "tidal_dl/gui_app/supporters.json:tidal_dl/gui_app" \
   tidal_dl/gui_app/__main__.py -n tidekeeper-gui

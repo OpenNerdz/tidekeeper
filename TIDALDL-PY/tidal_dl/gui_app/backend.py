@@ -14,18 +14,16 @@ from typing import Callable, Iterable, List, Optional
 
 import aigpy
 
-from .. import apiKey
+from .. import apiKey, updater
 from ..diagnostics import runDoctor
 from ..enums import SOUND_QUALITIES, AudioQuality, Type, VideoQuality, audio_quality_label
 from ..events import loginByConfig, logout, start, start_type
 from ..download import FAILED_TRACKS_FILE, downloadTrack, downloadVideo
 from ..lang.language import LANG
 from ..paths import PATHS, downloadRoot, openPath
-from ..printf import VERSION
 from ..settings import SETTINGS, TOKEN, syncPlaybackRateLimiter, _atomicWrite
-from ..runtime import DownloadCancelled, check_cancelled, job_context, configure_logging, redact
+from ..runtime import DownloadCancelled, check_cancelled, job_context, configure_logging, redact, sleep
 from ..tidal import TIDAL_API
-from ..updater import run_update
 from .supporters import bundled_supporters, load_supporters
 
 
@@ -674,6 +672,7 @@ class TidekeeperBackend:
         SETTINGS.adaptiveRateLimit = values.get("adaptiveRateLimit", True)
         SETTINGS.saveAsFlac = values.get("saveAsFlac", False)
         SETTINGS.saveReceipts = values.get("saveReceipts", True)
+        SETTINGS.checkForUpdates = values.get("checkForUpdates", True)
         SETTINGS.usePlaylistFolder = values["usePlaylistFolder"]
         SETTINGS.showProgress = values["showProgress"]
         SETTINGS.showTrackInfo = values["showTrackInfo"]
@@ -758,21 +757,46 @@ class TidekeeperBackend:
             runDoctor()
         return ''.join(output)
 
-    def update_app(self, include_gui: bool = True) -> str:
-        result = run_update(include_gui)
-        output = result.output.strip()
-        lines = []
-        if result.command:
-            lines.append("Command: " + " ".join(result.command))
-        if output:
-            lines.append(output)
-        lines.append(result.message)
-        if not result.ok and not result.standalone:
-            raise RuntimeError("\n".join(lines))
-        return "\n".join(lines)
+    def update_kind(self) -> str:
+        return updater.install_kind()
+
+    def known_update(self):
+        return updater.known_release()
+
+    def last_update_check(self) -> float:
+        return updater.last_checked()
+
+    def update_check_due(self) -> bool:
+        return updater.check_due()
+
+    def check_for_update(self):
+        return updater.check()
+
+    def prepare_update(self, release, progress):
+        """Download, verify and test a standalone update without installing it."""
+        return updater.prepare(release, progress)
+
+    def install_with_pip(self, release) -> str:
+        result = updater.pip_update(True, release.version, "tidal_dl.gui_app")
+        lines = ["Command: " + " ".join(result.command)] if result.command else []
+        output = "\n".join([*lines, result.output.strip(), result.message]).strip()
+        if not result.ok:
+            raise RuntimeError(output)
+        return output
+
+    def restart_into_update(self, staged):
+        """Put a downloaded update in place, if there is one, and open the new version."""
+        if staged is not None:
+            staged.install()
+        try:
+            return updater.Handover(updater.restart_command(), staged.undo if staged is not None else None)
+        except OSError:
+            if staged is not None:
+                staged.undo()
+            raise
 
     def version(self) -> str:
-        return VERSION
+        return updater.current_version()
 
     def supporters(self) -> List[str]:
         return load_supporters()
@@ -936,6 +960,30 @@ class DemoBackend(TidekeeperBackend):
             "[SUCCESS] Doctor finished.\n"
         )
 
-    def update_app(self, include_gui: bool = True) -> str:
-        target = "terminal and GUI" if include_gui else "terminal"
-        return f"Demo update completed for {target} install. Restart Tidekeeper to use the updated version."
+    # A pretend update, so the whole flow can be tried without changing anything.
+    def update_kind(self) -> str:
+        return "standalone"
+
+    def known_update(self):
+        return None
+
+    def last_update_check(self) -> float:
+        return 0.0
+
+    def update_check_due(self) -> bool:
+        return False
+
+    def check_for_update(self):
+        sleep(0.6)
+        return updater.Release("2099.1.1.0", "• This is a pretend update for trying things out.\n"
+                                             "• Nothing is downloaded or changed.")
+
+    def prepare_update(self, release, progress):
+        for done in range(0, 101, 2):
+            progress(done * 470_000, 47_000_000)
+            sleep(0.04)
+        sleep(0.6)
+        return None
+
+    def restart_into_update(self, staged):
+        return updater.Handover(updater.restart_command())

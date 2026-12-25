@@ -466,7 +466,7 @@ class GuiQueueTests(unittest.TestCase):
             self.window.show_download_error('One download failed')
         warning.assert_not_called()
         self.assertEqual(self.window.search_status.toolTip(), 'Connection timed out')
-        self.assertTrue(self.window.log_toggle.isChecked())
+        self.assertIn('One download failed', self.window.queue_status.toolTip())
         self.assertIn('One download failed', self.window.download_log.toPlainText())
 
     def test_failed_real_settings_save_restores_runtime_and_preserves_session(self):
@@ -486,22 +486,39 @@ class GuiQueueTests(unittest.TestCase):
         self.assertIs(TIDAL_API.apiKey, client)
         logout.assert_not_called()
 
-    def test_narrow_inspector_layout_preserves_titles_and_restores_columns(self):
-        self.window.resize(1024, 620)
+    def test_narrow_window_preserves_titles_and_restores_columns(self):
         self.window.show()
-        self.window.show_screen('settings')
-        self.app.processEvents()
-        self.assertGreaterEqual(self.window.settings_status.width(), 120)
-        for table in (self.window.results_table, self.window.queue_table):
-            self.assertGreaterEqual(table.columnWidth(1), 140)
-            self.assertEqual(table.horizontalScrollBar().maximum(), 0)
-        self.assertTrue(self.window.results_table.isColumnHidden(5))
-        self.assertTrue(self.window.queue_table.isColumnHidden(2))
-        self.window.show_screen('workspace')
-        self.window.resize(1180, 760)
-        self.app.processEvents()
-        self.assertFalse(self.window.results_table.isColumnHidden(5))
-        self.assertFalse(self.window.queue_table.isColumnHidden(2))
+        for size, id_hidden in (((980, 640), True), ((1180, 780), False)):
+            self.window.resize(*size)
+            for name, table in (('search', self.window.results_table), ('downloads', self.window.queue_table)):
+                self.window.show_screen(name)
+                self.app.processEvents()
+                self.assertGreaterEqual(table.columnWidth(1), 140)
+                self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(self.window.results_table.isColumnHidden(5), id_hidden)
+
+    def test_selection_never_moves_to_another_item(self):
+        first, second, third = self.backend.search('song', self.Type.Track)[:3]
+        self.window.set_search_results([first, second])
+        self.window.results_table.selectRow(0)
+        self.window.set_search_results([third])
+        self.assertEqual(self.window.selected_result_items(), [])
+
+        self.window.queue = [first, second]
+        self.window.refresh_queue_table()
+        self.window.queue_table.selectRow(0)
+        self.window.queue = [third, first, second]
+        self.window.refresh_queue_table()
+        self.assertEqual([self.window._row_item(self.window.queue_table, row)
+                          for row in self.window._selected_rows(self.window.queue_table)], [first])
+
+    def test_item_requested_as_a_run_ends_is_still_downloaded(self):
+        item = self.backend.search('song', self.Type.Track)[0]
+        self.window.download_in_progress = True
+        self.window._download_items([item])
+        with mock.patch.object(self.window, 'start_downloads') as start:
+            self.window._download_finished()
+        start.assert_called_once_with([item])
 
     def _wait_for_workers(self):
         from PySide6.QtTest import QTest
@@ -513,6 +530,7 @@ class GuiQueueTests(unittest.TestCase):
         self.fail('GUI workers did not finish within three seconds')
 
     def test_real_qt_workers_complete_search_and_partial_download(self):
+        from tidal_dl.gui_app.widgets import SUBTEXT_ROLE
         from PySide6.QtCore import QThread
         class WarningBackend:
             def download(self, item, log, progress):
@@ -536,7 +554,7 @@ class GuiQueueTests(unittest.TestCase):
             self._wait_for_workers()
         self.assertEqual(self.window.queue[0].status, 'Partial')
         self.assertEqual(self.window.queue[0].status_detail, 'Cover could not be saved')
-        self.assertTrue(self.window.log_toggle.isChecked())
+        self.assertEqual(self.window.queue_table.item(0, 1).data(SUBTEXT_ROLE), 'Cover could not be saved')
         self.assertIn('needs attention', self.window.queue_status.toolTip())
         self.assertFalse(self.window.download_in_progress)
 
@@ -786,10 +804,12 @@ class GuiQueueTests(unittest.TestCase):
         self.window.download_in_progress = True
         self.window.update_action_states()
         self.assertFalse(self.window.pages['settings'].isEnabled())
-        self.assertFalse(self.window.pages['account'].isEnabled())
+        account = (self.window.session_card, self.window.login_card, self.window.maintenance_card)
+        self.assertFalse(any(card.isEnabled() for card in account))
+        self.assertTrue(self.window.updates.isEnabled())
         self.window._download_finished()
         self.assertTrue(self.window.pages['settings'].isEnabled())
-        self.assertTrue(self.window.pages['account'].isEnabled())
+        self.assertTrue(all(card.isEnabled() for card in account))
 
     def test_queue_displays_downloaded_quality(self):
         item = self.backend.search('song', self.Type.Track)[0]
@@ -880,7 +900,7 @@ class GuiQueueTests(unittest.TestCase):
         logout.assert_not_called()
         self.assertFalse(self.window.login_polling)
         self.assertFalse(self.window.poll_timer.isActive())
-        self.assertEqual(self.window.device_login_button.text(), 'Start device login')
+        self.assertEqual(self.window.device_login_button.text(), 'Sign in to TIDAL')
 
     def test_late_poll_cannot_complete_or_unlock_a_new_login(self):
         from tidal_dl.gui_app.backend import AuthChallenge, AuthStatus
@@ -994,7 +1014,7 @@ class GuiQueueTests(unittest.TestCase):
 
     def test_close_explains_update_wait_without_cancelling_pip(self):
         from tidal_dl.gui_app.workers import TaskWorker
-        worker = TaskWorker(self.backend.update_app)
+        worker = TaskWorker(self.backend.install_with_pip)
         self.window.active_workers.add(worker)
         self.window.show()
         try:

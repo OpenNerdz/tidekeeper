@@ -9,6 +9,7 @@
 @Desc    :
 '''
 from .runtime import configure_logging, job_context, print
+import logging
 import sys
 import os
 import getopt
@@ -27,7 +28,7 @@ from .tidal import TIDAL_API
 from .diagnostics import runDoctor
 from .paths import PATHS, downloadRoot, openPath
 from .printf import Printf
-from .updater import run_update
+from . import updater
 
 
 def startGui():
@@ -152,7 +153,7 @@ def mainCommand(opts=None):
             return 1
 
     if flags & {'--update', '--update-gui'}:
-        return 0 if updateTidekeeper('--update-gui' in flags) else 1
+        return 0 if updateTidekeeper('--update-gui' in flags).ok else 1
 
     download_path = downloadRoot()
     if not aigpy.path.mkdirs(download_path):
@@ -208,20 +209,49 @@ def normalizeChoice(choice):
     return aliases.get(clean.lower(), clean)
 
 
+def notifyUpdate():
+    """Mention a newer version before the menu, asking GitHub at most once a day."""
+    if not SETTINGS.checkForUpdates or updater.install_kind() == "source":
+        return
+    if updater.check_due():
+        try:
+            updater.check(timeout=(3, 5))
+        except updater.UpdateError:
+            logging.debug('Version check unavailable')
+    release = updater.known_release()
+    if release is not None:
+        Printf.info(f"{LANG.select.PRINT_LATEST_VERSION} {release.version} (9: update)")
+
+
+def _showUpdateProgress():
+    shown = -1
+
+    def show(done, total):
+        nonlocal shown
+        percent = done * 100 // total
+        # A redrawn line in a terminal; a few plain lines in a log file.
+        if sys.stdout.isatty():
+            if percent != shown:
+                print(f"\rDownloading update... {percent}%", end="\n" if done == total else "", flush=True)
+                shown = percent
+        elif percent // 25 != shown:
+            shown = percent // 25
+            print(f"Downloading update... {percent}%")
+    return show
+
+
 def updateTidekeeper(include_gui=False):
     Printf.info("Updating Tidekeeper...")
-    result = run_update(include_gui)
+    result = updater.run_update(include_gui, _showUpdateProgress())
     if result.command:
         Printf.info("Command: " + " ".join(result.command))
     if result.output.strip():
         print(result.output.strip())
     if result.ok:
         Printf.success(result.message)
-    elif result.standalone:
-        Printf.info(result.message)
     else:
         Printf.err(result.message)
-    return result.ok
+    return result
 
 
 def main():
@@ -270,7 +300,7 @@ def _main():
     if not loginByConfig():
         loginByWeb()
 
-    Printf.checkVersion()
+    notifyUpdate()
 
     while True:
         Printf.choices()
@@ -301,6 +331,8 @@ def _main():
         elif choice == "8":
             Printf.settings()
         elif choice == "9":
-            updateTidekeeper(False)
+            if updateTidekeeper(False).changed:
+                # The files behind this process have been replaced.
+                return 0
         else:
             start(choice)

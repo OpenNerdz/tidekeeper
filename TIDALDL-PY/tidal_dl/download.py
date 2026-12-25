@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import time
 import tempfile
+from collections import OrderedDict
 from contextlib import ExitStack
 from functools import wraps
 from contextvars import copy_context
@@ -54,9 +55,13 @@ MAX_MEDIA_CONNECTIONS = 8
 DOWNLOAD_RETRIES = 4
 DOWNLOAD_CHUNK_SIZE = 256 * 1024
 MAX_ARTWORK_BYTES = 16 * 1024 * 1024
+# A few covers cover parallel tracks from a playlist without holding on to memory.
+ARTWORK_CACHE_SIZE = 4
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 FAILED_TRACKS_FILE = "failed-tracks.txt"
 failed_track_log_lock = Lock()
+_artwork_cache = OrderedDict()
+_artwork_lock = Lock()
 download_session_state = local()
 media_connection_slots = BoundedSemaphore(MAX_MEDIA_CONNECTIONS)
 
@@ -1208,6 +1213,31 @@ def _metadataArtistNames(item):
     return [str(name).strip()] if name else []
 
 
+class _Artwork:
+    def __init__(self):
+        self.lock = Lock()
+        self.data = None
+
+
+def _artworkBytes(url):
+    """Fetch a cover once and share it between the tracks of an album."""
+    with _artwork_lock:
+        entry = _artwork_cache.setdefault(url, _Artwork())
+        _artwork_cache.move_to_end(url)
+        while len(_artwork_cache) > ARTWORK_CACHE_SIZE:
+            _artwork_cache.popitem(last=False)
+    # Parallel tracks wait for the first one instead of all fetching it. A failed
+    # fetch stores nothing, so the next track tries again.
+    with entry.lock:
+        if entry.data is None:
+            response = _httpRequest('GET', url, allow_redirects=True, stream=True)
+            try:
+                entry.data = response_bytes(response, MAX_ARTWORK_BYTES, 'Cover artwork')
+            finally:
+                response.close()
+        return entry.data
+
+
 def _setMetaData(track: Track, album: Album, filepath, contributors, lyrics, stream=None):
     # The full album can be missing when its lookup failed; the track's own
     # summary still has the title and cover.
@@ -1238,13 +1268,10 @@ def _setMetaData(track: Track, album: Album, filepath, contributors, lyrics, str
     artwork = None
     try:
         if coverpath:
-            response = _httpRequest('GET', coverpath, allow_redirects=True, stream=True)
-            try:
-                with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as output:
-                    artwork = output.name
-                    output.write(response_bytes(response, MAX_ARTWORK_BYTES, 'Cover artwork'))
-            finally:
-                response.close()
+            data = _artworkBytes(coverpath)
+            with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as output:
+                artwork = output.name
+                output.write(data)
         error = _metadataSaveError(obj.save(artwork or ''))
         if error is not None:
             raise RuntimeError(error)

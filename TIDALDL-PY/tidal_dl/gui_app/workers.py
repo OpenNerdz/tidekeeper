@@ -32,6 +32,10 @@ class TaskWorker(QRunnable):
     def cancel(self):
         self._cancelled.set()
 
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
     @Slot()
     def run(self):
         try:

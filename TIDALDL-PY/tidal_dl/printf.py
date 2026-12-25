@@ -12,7 +12,6 @@ import threading
 import aigpy
 from .runtime import print
 import logging
-import requests
 import prettytable
 import shutil
 import getpass
@@ -116,17 +115,6 @@ class Printf(object):
         print(tb)
 
     @staticmethod
-    def checkVersion():
-        try:
-            with requests.get('https://pypi.org/pypi/tidekeeper/json', timeout=(3, 5)) as response:
-                response.raise_for_status()
-                onlineVer = response.json()['info']['version']
-            if aigpy.system.cmpVersion(onlineVer, VERSION) > 0:
-                Printf.info(LANG.select.PRINT_LATEST_VERSION + ' ' + onlineVer)
-        except (requests.RequestException, KeyError, TypeError, ValueError):
-            logging.debug('Version check unavailable')
-
-    @staticmethod
     def settings():
         data = SETTINGS
         configuredPriority = data.getAudioQualityPriority(data.audioQualityPriority)
@@ -168,6 +156,7 @@ class Printf(object):
             [LANG.select.SETTING_ADAPTIVE_RATE_LIMIT, data.adaptiveRateLimit],
             [LANG.select.SETTING_SAVE_AS_FLAC, data.saveAsFlac],
             [LANG.select.SETTING_SAVE_RECEIPTS, data.saveReceipts],
+            ["Check for updates", data.checkForUpdates],
         ])
         print(tb)
 

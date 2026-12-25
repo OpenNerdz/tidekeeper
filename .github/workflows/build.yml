@@ -134,12 +134,31 @@ jobs:
         shell: bash
         run: |
           GUI_FLAGS=""
-          if [[ "${{ runner.os }}" != "Linux" ]]; then
-            GUI_FLAGS="--windowed"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            GUI_FLAGS="--windowed --icon ../assets/tidekeeper.ico"
+          elif [[ "${{ runner.os }}" == "macOS" ]]; then
+            GUI_FLAGS="--windowed --icon ../assets/tidekeeper.icns"
           fi
           pyinstaller -F $GUI_FLAGS \
             --add-data "tidal_dl/gui_app/supporters.json:tidal_dl/gui_app" \
             tidal_dl/gui_app/__main__.py -n tidekeeper-gui
+          # An old version for the update test below. It is never released.
+          pyinstaller -F $GUI_FLAGS --paths . \
+            --add-data "tidal_dl/gui_app/supporters.json:tidal_dl/gui_app" \
+            scripts/update_e2e_app.py -n update-e2e
+        working-directory: TIDALDL-PY
+
+      - name: Update a packaged app to this build, and recover from a bad one
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          RUN=""
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            export QT_QPA_PLATFORM=xcb
+            RUN="xvfb-run -a"
+          fi
+          $RUN python scripts/update_e2e.py --old dist/update-e2e --gui dist/tidekeeper-gui \
+            --terminal dist/tidekeeper
         working-directory: TIDALDL-PY
 
       - name: Smoke test Linux GUI executable on X11

@@ -111,6 +111,7 @@ class Settings(aigpy.model.ModelBase):
     adaptiveRateLimit = True
     saveAsFlac = False
     saveReceipts = True
+    checkForUpdates = True
 
     downloadPath = "./download/"
     audioQuality = AudioQuality.Max
