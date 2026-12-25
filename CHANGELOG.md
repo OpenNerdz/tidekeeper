@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2026.12.25.1 - 2026-12-25
+
 <!-- release-title: A redesigned desktop app that updates itself -->
 
 - Redesign the desktop app with a sidebar, one clear page per task, and a bar on
@@ -19,6 +21,8 @@
 - Fix a selection carrying over to different items after a new search.
 - Fetch an album's cover once instead of again for every track.
 - Make progress updates much lighter with long queues.
+
+[Full changes](https://github.com/OpenNerdz/tidekeeper/compare/v2026.12.25.0...v2026.12.25.1)
 
 ## 2026.12.25.0 - 2026-12-25
 
