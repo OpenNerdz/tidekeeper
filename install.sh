@@ -131,7 +131,7 @@ Run:
   tidekeeper
 
 If the command is not found, add this to your shell profile:
-  export PATH="\$HOME/.local/bin:\$PATH"
+  export PATH="$BIN_DIR:\$PATH"
 
 Termux storage access, optional:
   termux-setup-storage

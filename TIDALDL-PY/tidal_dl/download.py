@@ -9,7 +9,7 @@
 @Desc    :
 '''
 
-from .runtime import check_cancelled, DownloadCancelled, sleep as cancellable_sleep
+from .runtime import cancel_job, check_cancelled, DownloadCancelled, sleep as cancellable_sleep
 import hashlib
 import logging
 import json
@@ -44,7 +44,7 @@ from .transfer_state import (
     record_completion, is_completed, completion_state, finished_for_request, remember_request,
 )
 from .runtime import run_process, redact, output_lock
-from .network_policy import UnsafeMediaUrl, validate_media_url
+from .network_policy import MediaHostUnresolved, UnsafeMediaUrl, validate_media_url
 
 
 DOWNLOAD_TIMEOUT = (5, 60)
@@ -217,7 +217,7 @@ def _httpRequest(method, url, attempts=DOWNLOAD_RETRIES, **kwargs):
                 continue
             response.raise_for_status()
             return response
-        except requests.RequestException as e:
+        except (requests.RequestException, MediaHostUnresolved) as e:
             last_error = e
             retry = attempt < attempts - 1 and _shouldRetryDownload(e)
             if response is not None:
@@ -716,7 +716,9 @@ def _downloadUrls(
                         future.result()
                 except DownloadCancelled:
                     raise
-                except Exception:
+                except BaseException as error:
+                    if isinstance(error, KeyboardInterrupt):
+                        cancel_job()
                     for pending in futures:
                         pending.cancel()
                     raise
@@ -749,7 +751,8 @@ def _downloadErrorHint(err):
         return " (hint: stream may be unavailable for this account or quality; try a lower quality/fallback order)"
     if "incomplete" in text and "expected" in text:
         return " (hint: retry the download; a partial transfer was discarded after size verification failed)"
-    if any(item in text for item in ("timeout", "connection", "network", "name or service not known")):
+    if any(item in text for item in ("timeout", "connection", "network", "name or service not known",
+                                 "could not be resolved")):
         return " (hint: check network/VPN/proxy/firewall, or run tidekeeper --doctor)"
     if any(item in text for item in ("permission", "denied", "access is denied", "readonly")):
         return " (hint: choose a writable download folder outside protected system directories)"
@@ -1206,8 +1209,12 @@ def _metadataArtistNames(item):
 
 
 def _setMetaData(track: Track, album: Album, filepath, contributors, lyrics, stream=None):
+    # The full album can be missing when its lookup failed; the track's own
+    # summary still has the title and cover.
+    trackAlbum = getattr(track, 'album', None)
+    album = album or trackAlbum or Album()
     obj = aigpy.tag.TagTool(filepath)
-    obj.album = track.album.title
+    obj.album = getattr(trackAlbum or album, 'title', None)
     obj.title = track.title
     if not aigpy.string.isNull(track.version):
         obj.title += f' ({track.version})'
@@ -1706,33 +1713,40 @@ def downloadTracks(tracks, album: Album = None, playlist: Playlist = None, progr
     else:
         futures = {}
         with ThreadPoolExecutor(max_workers=SETTINGS.concurrentTracks) as thread_pool:
-            for index, item in enumerate(tracks):
-                check_cancelled()
-                itemAlbum = album
-                if itemAlbum is None:
-                    itemAlbum = _getAlbum(item)
-                    item.trackNumberOnPlaylist = index + 1
-                if progress is not None:
-                    progress.begin_entry(index + 1, total, getattr(item, 'title', '') or '')
-                futures[thread_pool.submit(
-                    copy_context().run, downloadTrack,
-                    item,
-                    itemAlbum,
-                    playlist,
-                    **_trackProgressKwargs(index),
-                )] = index
+            try:
+                for index, item in enumerate(tracks):
+                    check_cancelled()
+                    itemAlbum = album
+                    if itemAlbum is None:
+                        itemAlbum = _getAlbum(item)
+                        item.trackNumberOnPlaylist = index + 1
+                    if progress is not None:
+                        progress.begin_entry(index + 1, total, getattr(item, 'title', '') or '')
+                    futures[thread_pool.submit(
+                        copy_context().run, downloadTrack,
+                        item,
+                        itemAlbum,
+                        playlist,
+                        **_trackProgressKwargs(index),
+                    )] = index
 
-            success = True
-            for future in as_completed(futures):
-                index = futures[future]
-                check, msg = future.result()
-                if progress is not None:
-                    progress.finish_entry(index + 1, total, check)
-                    if not check and hasattr(progress, 'note_failed_track'):
-                        progress.note_failed_track(tracks[index].id)
-                if not check:
-                    success = False
-                    logging.error("Track download failed: %s", msg)
+                success = True
+                for future in as_completed(futures):
+                    index = futures[future]
+                    check, msg = future.result()
+                    if progress is not None:
+                        progress.finish_entry(index + 1, total, check)
+                        if not check and hasattr(progress, 'note_failed_track'):
+                            progress.note_failed_track(tracks[index].id)
+                    if not check:
+                        success = False
+                        logging.error("Track download failed: %s", msg)
+            except KeyboardInterrupt:
+                # Leaving the pool waits for its threads, so stop them first.
+                cancel_job()
+                for pending in futures:
+                    pending.cancel()
+                raise
             return success
 
 

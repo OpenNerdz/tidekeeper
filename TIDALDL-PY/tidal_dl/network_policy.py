@@ -15,6 +15,10 @@ class UnsafeMediaUrl(ValueError):
     pass
 
 
+class MediaHostUnresolved(UnsafeMediaUrl, OSError):
+    """DNS gave no answer. Often brief (Wi-Fi, waking from sleep), so worth retrying."""
+
+
 def _public_addresses(hostname):
     now = time.monotonic()
     with _dns_lock:
@@ -24,7 +28,7 @@ def _public_addresses(hostname):
     try:
         records = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
     except socket.gaierror as error:
-        raise UnsafeMediaUrl('Media host could not be resolved.') from error
+        raise MediaHostUnresolved('Media host could not be resolved.') from error
     addresses = {record[4][0].split('%', 1)[0] for record in records}
     if not addresses:
         raise UnsafeMediaUrl('Media host did not resolve to an address.')

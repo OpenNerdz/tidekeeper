@@ -24,7 +24,7 @@ from .model import Album, Artist, Mix, Playlist, Track, Video
 from .paths import legacyDownloadNotice, migrateLegacyDownloads
 from .printf import Printf
 from .settings import SETTINGS, TOKEN, syncPlaybackRateLimiter
-from .tidal import TIDAL_API
+from .tidal import TIDAL_API, TidalApiError
 from .download import (
     _wantsAtmosDownload, downloadAlbumInfo, downloadCover, downloadTrack,
     downloadTracks, downloadVideo, downloadVideos,
@@ -126,9 +126,23 @@ def start_artist(obj: Artist, videoOnly=False, progress=None):
     albums = _preferAtmosAlbums(TIDAL_API.getArtistAlbums(obj.id, SETTINGS.includeEP))
     Printf.artist(obj, len(albums))
     success = True
+    failed = 0
     for item in albums:
         check_cancelled()
-        success = start_album(item, progress=progress) and success
+        try:
+            success = start_album(item, progress=progress) and success
+        except DownloadCancelled:
+            raise
+        except Exception as error:
+            if isinstance(error, TidalApiError) and error.statusCode in (401, 429):
+                # Every other album would fail the same way.
+                raise
+            Printf.err(f"Album '{getattr(item, 'title', '')}' failed: {error}")
+            failed += 1
+    if failed:
+        # Raise rather than return False: these albums have no failed-track
+        # entries, so a retry must cover the whole artist again.
+        raise RuntimeError(f"{failed} of {len(albums)} albums could not be loaded. Retry to download them.")
     return success
 
 

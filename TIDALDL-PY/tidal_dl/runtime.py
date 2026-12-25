@@ -69,6 +69,13 @@ def job_context(output=None, cancel=None, warning=None):
         _output.reset(out_token)
 
 
+def cancel_job():
+    """Ask every worker sharing this job's context to stop."""
+    event = _cancel.get()
+    if event is not None:
+        event.set()
+
+
 def check_cancelled():
     event = _cancel.get()
     if event is not None and event.is_set():

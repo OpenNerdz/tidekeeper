@@ -8,10 +8,12 @@
 @Contact :   yaronhuang@foxmail.com
 @Desc    :
 '''
-from .runtime import configure_logging, print
+from .runtime import configure_logging, job_context, print
 import sys
 import os
 import getopt
+from threading import Event
+
 import aigpy
 
 from . import apiKey
@@ -224,7 +226,9 @@ def updateTidekeeper(include_gui=False):
 
 def main():
     try:
-        return _main()
+        # Lets Ctrl+C reach download threads as well as this one.
+        with job_context(cancel=Event()):
+            return _main()
     except KeyboardInterrupt:
         Printf.info('Cancelled. Partial transfers are kept for retry.')
         return 130

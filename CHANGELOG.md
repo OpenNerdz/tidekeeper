@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+<!-- release-title: Reliable cancelling, retries, and artist downloads -->
+
+- Ctrl+C now stops parallel downloads promptly instead of finishing every
+  queued track first.
+- Retry when a media server's address briefly can't be looked up, for example
+  just after Wi-Fi reconnects or the computer wakes, instead of failing the track.
+- One album that fails to load no longer stops the rest of an artist's
+  downloads.
+- Keep the title, artist, and other tags on playlist tracks when TIDAL can't
+  provide the full album details.
+
 ## 2026.12.17.0 - 2026-12-17
 
 <!-- release-title: Count computer sleep toward TIDAL pauses -->
