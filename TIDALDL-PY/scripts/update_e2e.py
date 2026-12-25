@@ -112,8 +112,14 @@ def main():
         for path in (terminal, gui):
             assert self_test(path, root) == updater.current_version(), path.name
         print("Both apps pass their start-up test")
-        for result in pool.map(lambda mode: run(mode, old, gui, root), ("restart", "close", "broken")):
-            print(result)
+        # Report every outcome before failing, so one problem does not hide another.
+        runs = [pool.submit(run, mode, old, gui, root) for mode in ("restart", "close", "broken")]
+        problems = [str(done.exception()) for done in runs if done.exception()]
+        for done in runs:
+            if not done.exception():
+                print(done.result())
+        if problems:
+            raise SystemExit("\n\n".join(problems))
 
 
 if __name__ == "__main__":

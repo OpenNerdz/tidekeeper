@@ -14,6 +14,7 @@
 - Use the new Tidekeeper logo in the app and as its icon on Windows and macOS.
 - Download any search result with one click, including while other downloads run.
 - Show why a download failed in its own row, and filter the queue by status.
+- Fix the desktop app crashing after a while on ARM Linux.
 - Keep search results in TIDAL's order until you sort them.
 - Fix a selection carrying over to different items after a new search.
 - Fetch an album's cover once instead of again for every track.

@@ -114,12 +114,14 @@ class UpdateCard(Card):
         # An update started meanwhile takes over, and this answer no longer matters.
         def checked(release):
             if self._worker is worker:
+                self._worker = None  # answered, so another check can start
                 self._checked_now = True
                 self.release = release
                 self._set_state("available" if release is not None else "idle")
 
         def failed(message):
             if self._worker is worker and self.state == "checking":
+                self._worker = None
                 self._set_state("available" if self.release is not None else "idle", message)
             else:
                 logging.debug("Update check failed: %s", message)

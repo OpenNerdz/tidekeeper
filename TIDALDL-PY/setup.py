@@ -106,7 +106,14 @@ setup(
         if line.strip() and not line.lstrip().startswith("#")
     ],
     extras_require={
-        "gui": ["PySide6-Essentials>=6.5"],
+        # Newer PySide6 builds for ARM Linux lose references to None on Python 3.11
+        # and older, which crashes the app after a while. Python 3.12+ is immune.
+        "gui": [
+            "PySide6-Essentials>=6.5; python_version >= '3.12' or sys_platform != 'linux'"
+            " or platform_machine != 'aarch64'",
+            "PySide6-Essentials>=6.5,<6.8; python_version < '3.12' and sys_platform == 'linux'"
+            " and platform_machine == 'aarch64'",
+        ],
         "dev": ["ruff>=0.8.0"],
     },
     entry_points={'console_scripts': [
