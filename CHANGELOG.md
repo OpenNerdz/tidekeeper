@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2026.12.25.0 - 2026-12-25
+
 <!-- release-title: Reliable cancelling, retries, and artist downloads -->
 
 - Ctrl+C now stops parallel downloads promptly instead of finishing every
@@ -12,6 +14,8 @@
   downloads.
 - Keep the title, artist, and other tags on playlist tracks when TIDAL can't
   provide the full album details.
+
+[Full changes](https://github.com/OpenNerdz/tidekeeper/compare/v2026.12.17.0...v2026.12.25.0)
 
 ## 2026.12.17.0 - 2026-12-17
 
